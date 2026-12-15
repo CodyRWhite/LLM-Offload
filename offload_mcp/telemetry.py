@@ -16,26 +16,38 @@ except ImportError:  # pragma: no cover
 from .config import Config, CounterfactualCfg, SinkCfg, load_prices
 
 log = logging.getLogger("offload.telemetry")
-SCHEMA = 1
+SCHEMA = 2
 PRICE_KEYS = ("input", "output", "cache_read", "cache_write")
 
 
 @dataclass
 class CallStat:
-    stage: str            # "draft" | "critic"
-    node: str
-    model: str
-    tokens_in: int
-    tokens_out: int
-    eval_duration_ns: int = 0
-    total_duration_ns: int = 0
+    stage: str                      # "draft" | "critic"
+    model: str                      # LiteLLM model group
+    tokens_in: int | None           # None: gateway returned no usage
+    tokens_out: int | None
+    node: str | None = None         # x-litellm-model-api-base host
+    model_id: str | None = None     # x-litellm-model-id
+    duration_ms: float | None = None  # x-litellm-response-duration-ms
+    call_id: str | None = None      # x-litellm-call-id
+    wall_s: float = 0.0
     round: int = 1
+
+    @property
+    def secs(self) -> float:
+        return self.duration_ms / 1000.0 if self.duration_ms and self.duration_ms > 0 else self.wall_s
+
+
+def _sum(vals: list[int | None]) -> int | None:
+    """Sum of known values; None when no call reported any."""
+    known = [v for v in vals if v is not None]
+    return sum(known) if known else None
 
 
 def cost_usd(prices: dict[str, dict[str, float | None]], model: str, *, input: float, output: float,
              cache_read: float = 0, cache_write: float = 0) -> float | None:
     """USD from token counts; None if any of the model's four prices is missing."""
-    row = prices.get(model) or {}
+    row = prices.get(model) or prices.get(model.lower()) or {}
     if any(row.get(k) is None for k in PRICE_KEYS):
         return None
     return (input * row["input"] + output * row["output"]
@@ -46,32 +58,46 @@ def _round_cost(v: float | None) -> float | None:
     return None if v is None else round(v, 6)
 
 
-def build_record(*, job_id: str, task: str, route: str, node: str | None, model: str | None,
+def build_record(*, job_id: str, task: str, route: str, fallback_model: str | None, model: str | None,
                  calls: list[CallStat], rounds: int, successful_draft: CallStat | None,
                  cf: CounterfactualCfg, prices: dict[str, dict[str, float | None]],
                  flags: int, files: int, args_chars: int, result_chars: int,
                  ts: datetime | None = None) -> dict[str, Any]:
-    by_stage: dict[str, dict[str, int]] = {"draft": {"in": 0, "out": 0}, "critic": {"in": 0, "out": 0}}
-    for c in calls:
-        s = by_stage.setdefault(c.stage, {"in": 0, "out": 0})
-        s["in"] += c.tokens_in
-        s["out"] += c.tokens_out
-    t_in = sum(c.tokens_in for c in calls)
-    t_out = sum(c.tokens_out for c in calls)
-    secs = sum(c.total_duration_ns for c in calls) / 1e9
-    eval_s = sum(c.eval_duration_ns for c in calls) / 1e9
-    tps = round(t_out / eval_s, 2) if eval_s > 0 else 0.0
+    """Dollar fields are a convenience estimate. The authoritative cost calculation is the
+    orchestrator's nightly job, from these records plus LiteLLM spend logs joined on job_id."""
+    by_stage: dict[str, dict[str, int | None]] = {"draft": {"in": 0, "out": 0}, "critic": {"in": 0, "out": 0}}
+    for st in sorted({c.stage for c in calls} | {"draft", "critic"}):
+        sc = [c for c in calls if c.stage == st]
+        by_stage[st] = {"in": _sum([c.tokens_in for c in sc]) if sc else 0,
+                        "out": _sum([c.tokens_out for c in sc]) if sc else 0}
+    t_in = _sum([c.tokens_in for c in calls]) if calls else 0
+    t_out = _sum([c.tokens_out for c in calls]) if calls else 0
+    secs = sum(c.secs for c in calls)
+    timed = [c for c in calls if c.tokens_out and c.secs > 0]
+    tps = round(sum(c.tokens_out for c in timed) / sum(c.secs for c in timed), 2) if timed else 0.0
+
+    nodes = list(dict.fromkeys(c.node for c in calls if c.node))
+    first_draft = next((c for c in calls if c.stage == "draft"), None)
+    node = first_draft.node if first_draft else None
 
     # Counterfactual: only the successful draft round (a cloud agent would not repeat the
-    # local model's mistakes). No successful draft (busy/failed) -> zero tokens.
+    # local model's mistakes). No successful draft (busy/failed) -> zero tokens; no usage -> null.
+    cf_model = fallback_model
+    cf_in: int | None
+    cf_out: int | None
     if successful_draft is not None:
-        cf_in = round(successful_draft.tokens_in * cf.tokenizer_factor * cf.agent_turns)
-        cf_out = round(successful_draft.tokens_out * cf.tokenizer_factor)
+        cf_in = (None if successful_draft.tokens_in is None
+                 else round(successful_draft.tokens_in * cf.tokenizer_factor * cf.agent_turns))
+        cf_out = (None if successful_draft.tokens_out is None
+                  else round(successful_draft.tokens_out * cf.tokenizer_factor))
         cf_cr = cf.cached_prefix_tokens * cf.agent_turns
         cf_cw = cf.cache_write_tokens
     else:
         cf_in = cf_out = cf_cr = cf_cw = 0
-    cf_cost = cost_usd(prices, cf.model, input=cf_in, output=cf_out, cache_read=cf_cr, cache_write=cf_cw)
+    if cf_in is None or cf_out is None or cf_model is None:
+        cf_cost = None
+    else:
+        cf_cost = cost_usd(prices, cf_model, input=cf_in, output=cf_out, cache_read=cf_cr, cache_write=cf_cw)
 
     oh_in, oh_out = round(args_chars / 4), round(result_chars / 4)
     oh_row = prices.get(cf.orchestrator_model) or {}
@@ -80,15 +106,20 @@ def build_record(*, job_id: str, task: str, route: str, node: str | None, model:
         oh_cost = (oh_in * oh_row["input"] + oh_out * oh_row["output"]) / 1e6
 
     savings_usd = None if cf_cost is None or oh_cost is None else cf_cost - oh_cost
-    savings_tokens = (cf_in + cf_out + cf_cr + cf_cw) - (oh_in + oh_out)
+    savings_tokens = (None if cf_in is None or cf_out is None
+                      else (cf_in + cf_out + cf_cr + cf_cw) - (oh_in + oh_out))
     ts = ts or datetime.now(timezone.utc)
     return {
         "schema": SCHEMA, "job_id": job_id, "ts": ts.strftime("%Y-%m-%dT%H:%M:%SZ"), "task": task,
-        "route": route, "node": node, "model": model,
+        "route": route, "fallback_model": fallback_model, "node": node, "nodes": nodes, "model": model,
+        "litellm_call_ids": [c.call_id for c in calls if c.call_id],
         "local": {"in": t_in, "out": t_out, "calls": len(calls), "rounds": rounds,
                   "secs": round(secs, 3), "tps": tps, "by_stage": by_stage},
-        "local_cache": {"read": None, "write": None},   # Ollama does not report KV-cache hits
-        "counterfactual": {"model": cf.model, "in": cf_in, "out": cf_out, "cache_read": cf_cr,
+        "call_log": [{"stage": c.stage, "round": c.round, "model": c.model, "node": c.node,
+                      "model_id": c.model_id, "duration_ms": c.duration_ms, "call_id": c.call_id,
+                      "in": c.tokens_in, "out": c.tokens_out} for c in calls],
+        "local_cache": {"read": None, "write": None},   # not reported by the gateway
+        "counterfactual": {"model": cf_model, "in": cf_in, "out": cf_out, "cache_read": cf_cr,
                            "cache_write": cf_cw, "est_cost_usd": _round_cost(cf_cost)},
         "cloud_overhead": {"in_est": oh_in, "out_est": oh_out, "est_cost_usd": _round_cost(oh_cost)},
         "est_savings_usd": _round_cost(savings_usd),
