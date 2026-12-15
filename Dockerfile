@@ -6,6 +6,11 @@
 #     offload-mcp --config /config/offload.yaml
 FROM python:3.12-slim
 
+LABEL org.opencontainers.image.source="https://github.com/CodyRWhite/llm-offload" \
+      org.opencontainers.image.description="MCP server that offloads docs/code edits to Ollama nodes" \
+      org.opencontainers.image.licenses="MIT" \
+      io.modelcontextprotocol.server.name="io.github.codyrwhite/llm-offload"
+
 RUN apt-get update \
  && apt-get install -y --no-install-recommends git \
  && rm -rf /var/lib/apt/lists/* \
@@ -13,7 +18,7 @@ RUN apt-get update \
  && git config --system --add safe.directory '*'
 
 WORKDIR /app
-COPY pyproject.toml README.md ./
+COPY pyproject.toml README.md LICENSE ./
 COPY offload_mcp ./offload_mcp
 RUN pip install --no-cache-dir .
 
