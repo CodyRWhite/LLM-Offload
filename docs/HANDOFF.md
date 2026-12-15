@@ -1,29 +1,37 @@
 # Handoff: roll LLM offload into the orchestrator
 
-**From:** planning session · **To:** orchestrator agent · **Repo:** `llm-offload` (branch `feature/offload-mcp`)
+**From:** planning session · **To:** orchestrator agent · **Repo:** `CodyRWhite/LLM-Offload` (branch `integration`)
 **Spec:** `docs/PLAN.md` in the repo. Read it before starting; this brief only covers what you need to do.
 
 ## Goal
 
-Route documentation phases (and later simple code edits) through the `offload-mcp` server, which runs them on the internal Qwen models on the 3 DGX nodes. Fall back to a cloud subagent when the cluster is busy or the job fails. Measure the savings.
+Route documentation phases (and later simple code edits) through the `offload-mcp` server. It runs them on the internal Qwen models through the LiteLLM gateway, which load-balances across the 3 DGX nodes. Fall back to a cloud subagent when there's no local capacity or the job fails. Each night, work out what offloading saved, in your nightly dream/pulse.
 
 ## What exists
 
-- `offload-mcp`: a stdio MCP server with 3 tools:
-  - `offload_status()`: cheap capacity check.
-  - `offload_edit(task, brief, paths, repo, context_paths?, mode?, job_id?, max_wait_s?)`: draft → deterministic validation → local critic → retry → flag. Writes edits to the working tree **uncommitted** (`mode="write"`) or to a patch file (`mode="patch"`). It never commits or pushes.
+- **`offload-mcp`**: a stdio MCP server. It talks **only to LiteLLM**, never to the nodes directly. Tools:
+  - `offload_status()`: cheap capacity check (gateway up, free slots, estimated wait).
+  - `offload_edit(task, brief, paths, repo, fallback_model, context_paths?, mode?, job_id?, max_wait_s?)`: draft → deterministic validation → local critic → retry → flag.
+    - It writes edits to the working tree **uncommitted** (`mode="write"`) or to a patch file (`mode="patch"`). It never commits or pushes.
+    - `fallback_model` is **required**; see "Cost accounting" below.
   - `offload_report(job_id)`: full telemetry record, for debugging only.
-- `Dockerfile` for running it under Docker MCP Gateway or ToolHive. Mount repos at the same absolute path as on the host.
-- Configs: `config/offload.example.yaml`, `config/prices.example.yaml`, `deploy/ollama.env`, `deploy/ollama-override.conf`, `deploy/litellm.config.yaml`.
-- Telemetry: one JSONL record per job (optionally also POSTed to a webhook), including counterfactual cloud tokens and estimated savings.
+- **Tagging:** every LiteLLM call offload-mcp makes carries:
+  - `x-litellm-end-user-id: offload@<host>`
+  - `x-litellm-spend-logs-metadata` with `job_id`, `task`, `stage`, `round` and `fallback_model`
+  - `x-litellm-tags: offload,<task>,<stage>`
+
+  So every offload token appears in LiteLLM's spend logs, alongside Open WebUI users, who are tracked per user through forwarded headers.
+- **Telemetry:** one JSONL record per job: local tokens, node, LiteLLM call IDs, `fallback_model`, and the token-level counterfactual. Its dollar fields are a rough estimate only; **you** calculate the real costs (below).
+- **`Dockerfile`** for running under Docker MCP Gateway or ToolHive. Mount repos at the same absolute path as on the host.
+- **Config and deploy files:** `config/offload.example.yaml`, `deploy/litellm.config.yaml`, `deploy/open-webui.env`, `deploy/ollama.env`, `deploy/ollama-override.conf`, `deploy/README.md`.
 
 ## Rules (carry these into everything you do)
 
-- Work on a `feature/<topic>` branch, one topic per branch. Merge finished work into `integration`, and build or deploy only from `integration`. Push both.
+- Work on a `feature/<topic>` branch, one topic per branch. PRs go into `integration`; `main` only takes PRs from `integration`. Build or deploy only from `integration`. Push your branches.
 - Commits are authored as **Cody White <codyrwhite@icloud.com>**, with no Claude co-author and no "generated with" footer.
 - Back up any file you replace and keep a rollback path. Before deploying, diff against what's currently running.
-- **Stop and ask Cody** before anything on the DGX nodes, the gateway VM or Open WebUI: env changes, service restarts, model pulls, firewall rules. Those are deploys. Prepare the exact commands and wait for his approval.
-- Never ask Cody to paste secrets (LiteLLM master key, webhook tokens). Give him the command that prompts for them, such as `read -rs LITELLM_MASTER_KEY` into an env file with `chmod 600`.
+- **Stop and ask Cody** before anything on the DGX nodes, the gateway VM, LiteLLM, Postgres or Open WebUI: env changes, service restarts, model pulls, key creation, firewall rules. Those are deploys. Prepare the exact commands and wait for his approval.
+- Never ask Cody to paste secrets (LiteLLM master or virtual keys, database passwords, webhook tokens). Give him a command that prompts for them (`read -rs VAR`) and writes them to a `chmod 600` env file.
 - If the project has a workboard, keep it current as you go. Anything needing Cody's decision or a physical check goes to blocked.
 
 ## Steps
@@ -31,32 +39,52 @@ Route documentation phases (and later simple code edits) through the `offload-mc
 ### 1. Review and install (orchestrator machine)
 
 ```bash
-git clone <repo> llm-offload && cd llm-offload && git checkout feature/offload-mcp
-python -m venv .venv && . .venv/bin/activate && pip install -e . && python -m pytest -q
+git clone https://github.com/CodyRWhite/LLM-Offload.git llm-offload && cd llm-offload && git checkout integration
+python -m venv .venv && . .venv/bin/activate && pip install -e '.[test]' && python -m pytest -q
 cp config/offload.example.yaml config/offload.yaml
-cp config/prices.example.yaml  config/prices.yaml
 ```
 
-- Edit `config/offload.yaml`: node URLs and hostnames, model tags (match `ollama list` on the nodes), and telemetry sink path or webhook URL.
-- Fill in `config/prices.yaml` from https://www.anthropic.com/pricing. Leave a price null if you can't confirm it; dollar fields then stay null but token savings still record.
-- Review the code before running it against real repos. Pay most attention to `gitops.py` (path safety) and `validate.py` (the only things it executes: `bash -n`, `py_compile`, allow-listed `--help`).
+- Edit `config/offload.yaml`: the gateway URL, the LiteLLM model group names per task (they must match `model_name` in `deploy/litellm.config.yaml`), and the telemetry sink path or webhook.
+- Keep the offload-mcp virtual key out of Claude's config. Use a small wrapper that loads it from a `chmod 600` env file:
+
+  ```bash
+  install -m 700 /dev/null ~/.local/bin/offload-mcp-run
+  cat > ~/.local/bin/offload-mcp-run <<'EOF'
+  #!/usr/bin/env bash
+  set -a; . "$HOME/.config/offload/env"; set +a     # contains LITELLM_API_KEY=...
+  exec "$HOME/llm-offload/.venv/bin/offload-mcp" --config "$HOME/llm-offload/config/offload.yaml" "$@"
+  EOF
+  # Cody creates the env file himself:
+  #   mkdir -p ~/.config/offload && read -rs K && printf 'LITELLM_API_KEY=%s\n' "$K" > ~/.config/offload/env && chmod 600 ~/.config/offload/env
+  ```
+- Review the code before running it against real repos. Pay most attention to `gitops.py` (path safety) and `validate.py`. The only things it executes are `bash -n`, in-process `py_compile`, and allow-listed `--help`.
 
 ### 2. Phased bring-up (follow PLAN.md §8)
 
-Phases 0–1 (nodes, gateway) need Cody's approval. Hand him the commands; don't run them yourself.
+**Gateway first (Cody approves; you prepare).** Follow `deploy/README.md`:
+1. LiteLLM with Postgres and least-busy routing over the 3 nodes.
+2. Open WebUI pointed at LiteLLM with `ENABLE_FORWARD_USER_INFO_HEADERS=True`.
+3. Virtual keys: one for Open WebUI, one per offload-mcp host.
 
-Phase 2: register the server against **dgx1 only** and test it on a scratch repo:
+Then verify:
+- One Open WebUI chat shows up on LiteLLM's Logs page **with the user** on it.
+- The verification curl returns a `usage` block and an `x-litellm-model-api-base` header.
+
+**Register offload-mcp and test it on a scratch repo:**
 
 ```bash
-claude mcp add offload --scope user \
-  -e OFFLOAD_CONFIG=$PWD/config/offload.yaml \
-  -- $PWD/.venv/bin/offload-mcp --config $PWD/config/offload.yaml
+claude mcp add offload --scope user -- ~/.local/bin/offload-mcp-run
 claude mcp list
 ```
 
-Run 5 docs jobs. Pass if: all 5 return `done`, the flags make sense (every edited command or config block is flagged), the JSONL has 5 records, and `git status` shows only the intended files changed.
-
-Phase 3: add dgx2 and dgx3, then run 3 or more jobs in parallel. Confirm they spread across nodes. Force a `busy` once (set `max_wait_s` to 1) and confirm the fallback path works.
+- **Five sequential docs jobs.** Pass if:
+  - all 5 return `done`;
+  - every edited command or config block is flagged;
+  - the JSONL has 5 records, each with a `node`;
+  - LiteLLM's spend logs show the calls under `offload@<host>` with the right `job_id` in their metadata;
+  - `git status` shows only the intended files changed.
+- **Three or more jobs in parallel.** Confirm LiteLLM spreads them across nodes, using the `node` in the telemetry.
+- **Force `busy` once** (`max_wait_s=1`) and confirm the fallback path works end to end, including the dispatch log entry.
 
 ### 3. Orchestrator changes
 
@@ -66,44 +94,90 @@ Add this to the orchestrator's CLAUDE.md (or equivalent) and keep it stable afte
 ## Offloading to the internal cluster
 - Docs phases (README, guides, changelogs, code comments/docstrings) go to `offload_edit` with task="docs".
   Simple, well-specified code edits may use task="code" once enabled in config.
+- **Before calling, pick the agent model exactly as you would for a cloud subagent doing
+  this job** (by workload: Haiku for mechanical docs, Sonnet when the docs need judgement,
+  Opus only for hard work). Pass it as `fallback_model`. That model is the cost baseline
+  for this job, and it's the model you'll use if the offload doesn't complete.
+- Log a dispatch line to session data before the call (see "Cost accounting").
 - Pass **paths, never file contents**. Put source-of-truth files in context_paths.
 - The brief must be self-contained: goal, audience, what to change, what not to touch,
   facts to use. The local model can't explore or ask questions.
 - Batch: one docs job per feature merge, not per change.
 - On `done`: read `summary` + `diffstat`, then `git diff` **only the flagged hunks**.
   Fix or reject anything wrong, then commit (author Cody White, no co-author).
-- On `busy`: spawn a Haiku subagent (Sonnet if the docs need judgement) with the
-  **same brief**. Don't wait or poll.
+- On `busy`: spawn a subagent on **`fallback_model`** with the **same brief** and the same
+  job_id in its first message. Don't wait or poll.
 - On `failed` with retryable=true: retry `offload_edit` **once**; if it fails again,
-  use the cloud subagent. Never loop.
+  use the `fallback_model` subagent. Never loop.
 - On `failed` with retryable=false: read `reason`; fix the precondition (branch,
-  dirty paths, file too big) or send the job to a cloud subagent.
-- If you redo a `done` job's output in the cloud, log it as a redo (see step 4).
+  dirty paths, file too big) or send the job to the `fallback_model` subagent.
+- If you reject or rewrite a `done` job's output in the cloud, log a redo line.
 - Main session runs on Sonnet; switch to Opus only for hard design or debugging.
 ```
 
-### 4. Measurement
+### 4. Cost accounting (nightly dream/pulse)
 
-- Record **redos**: whenever the orchestrator rejects or rewrites a `done` job, add a line to the same sink, e.g. `{"schema":1,"type":"redo","job_id":...,"reason":...}`. If the sink isn't easy to reach, propose a small `offload_redo(job_id, reason)` tool to Cody instead.
-- Optional, for real cloud numbers: set `CLAUDE_CODE_ENABLE_TELEMETRY=1` with an OTLP exporter to Cody's analytics, and join on `job_id`. The orchestrator should put the `job_id` in its first message to a fallback subagent.
-- After 2 weeks, report per task type: jobs, % done / busy / failed, redo rate, estimated tokens and $ saved, median local seconds. If a task type's redo rate is above ~25 %, recommend disabling it.
+**The orchestrator owns the cost calculation.** offload-mcp only reports tokens. The dollar fields in its records are a rough estimate; don't use them for reporting.
+
+**At dispatch time**, write one line to session data for every offload job:
+
+```json
+{"type":"offload_dispatch","job_id":"docs-...","ts":"...","task":"docs",
+ "fallback_model":"haiku","why":"mechanical README update","session_id":"..."}
+```
+
+Then write one outcome line: `offload_done`, `offload_fallback` (busy or failed, run on the cloud agent) or `offload_redo` (done but redone in the cloud). Each carries the `job_id` and the cloud tokens the orchestrator itself spent on it: the tool call, reading the result, reviewing flagged hunks, and any fallback or redo subagent. Take those token counts from session data or Claude Code OpenTelemetry (`CLAUDE_CODE_ENABLE_TELEMETRY=1`), split by input, output, cache read and cache write.
+
+**Nightly pulse:** for the previous day,
+1. **Load:**
+   - dispatch and outcome lines from session data;
+   - offload-mcp's JSONL records;
+   - LiteLLM spend-log rows where the end user is `offload@*`.
+
+   Join them all on `job_id`. LiteLLM is the source of truth for local tokens and the node; the JSONL is the source for rounds, flags and the counterfactual token estimate.
+2. **Price each job at its `fallback_model`'s rates:**
+   - **Avoided cost:** what the `fallback_model` subagent would have spent. Use the counterfactual tokens (input, output, cache read and write) from the JSONL. If your own session data has a better per-workload estimate (actual token use of similar past cloud docs jobs on that model), use that and record which method you used.
+   - **Overhead:** the orchestrator's own cloud tokens for the job, priced at the model the orchestrator ran on.
+   - **Net saving:**
+
+     | Outcome | Net saving |
+     |---|---|
+     | `done` | avoided − overhead |
+     | `fallback` | −overhead (you paid the cloud anyway, plus the attempt) |
+     | `redo` | −(overhead + redo cost) |
+3. **Prices:** keep one table in your config, in USD per million tokens per model and token type, taken from https://www.anthropic.com/pricing. Record the price-table version or date with every nightly result. If a price is missing, report tokens only for that model; don't guess.
+4. **Write a daily summary to Cody's analytics,** grouped by task and by `fallback_model`:
+   - jobs, with % done / fallback / redo;
+   - local tokens (in/out) and the node split;
+   - avoided cost, overhead and net saving, in tokens and $;
+   - median local seconds;
+   - the price-table version.
+5. **Flag:**
+   - Any task type or `fallback_model` bucket with a redo rate above about 25 % or a net saving ≤ 0 over 7 days: recommend disabling it.
+   - Any day where more than half the jobs fell back: possible cluster capacity issue.
 
 ### 5. Merge
 
-When phases 2–4 pass: merge `feature/offload-mcp` and your orchestrator feature branch into `integration`, push both, and update the workboard.
+When the bring-up and step 4 work (one nightly pulse ran with real data): PR your orchestrator feature branch into `integration`, push it, and update the workboard.
 
-## Known gaps (from the build; verify these first)
+## Known gaps (verify these first)
 
-- Tested only against a fake Ollama and `mcp` 2.3.0 / `httpx2`. Not yet verified: real `/api/chat` and `/api/ps` response shapes, 503 when the queue is full, model-name formats, Qwen3 `<think>` stripping, older `mcp` (the FastMCP shim) and real `httpx`. Run `pytest` on the install host, then one real job against dgx1.
+- offload-mcp was tested against a mocked LiteLLM. Confirm these against the real gateway, starting with the curl in `deploy/README.md`:
+  - the `usage` block, and the `x-litellm-*` response headers (does the node header hold a full URL?);
+  - whether the gateway returns 429/503 under load;
+  - whether `/health/liveliness` answers 200 without auth;
+  - the `general_settings` key spellings in `deploy/litellm.config.yaml`;
+  - whether the spend-logs metadata and tags headers actually land in the spend logs.
+- The telemetry schema is version 2: it adds `fallback_model`, `nodes`, `litellm_call_ids` and `call_log`. Token fields are `null` when LiteLLM returns no `usage`; treat those jobs as unpriced in the nightly pulse.
+- Per-user rows from Open WebUI: one upstream LiteLLM issue reported the forwarded user missing from the spend logs. Confirm with one test chat before relying on it.
 - The prompts haven't been tuned on real Qwen output. Check the first 5 drafts carefully.
 - The `--help` flag-check allowlist is empty by default. Only add tools whose top-level `--help` lists all their flags.
-- `streamable-http` transport and `pip install -e .` were not exercised during the build.
-- The router counts a node with no models loaded as having no capacity. Make sure the models are loaded (`ollama ps`) before testing.
 
 ## Report back to the main session
 
 1. Test results (pytest summary) and anything you changed in the code, with the reasons.
-2. Phase 2 and 3 results: job IDs, statuses, nodes used, and anything odd in the flags.
-3. The exact node and gateway commands you prepared for Cody, and whether he approved them.
-4. The CLAUDE.md diff you applied.
-5. Open questions or blockers.
+2. Bring-up results: job IDs, statuses, nodes used, spend-log rows found, and anything odd in the flags.
+3. The exact gateway, node and Open WebUI commands you prepared for Cody, and whether he approved them.
+4. The CLAUDE.md diff you applied, and where the dispatch and outcome lines are written.
+5. The first nightly pulse output, with the price-table version.
+6. Open questions or blockers.
