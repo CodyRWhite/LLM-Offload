@@ -4,8 +4,8 @@ import subprocess
 
 import pytest
 
-from fakes import FakeNode, make_transport
-from offload_mcp.backend import OllamaBackend
+from fakes import FakeGateway, make_transport
+from offload_mcp.backend import GatewayBackend
 from offload_mcp.config import Config
 from offload_mcp.pipeline import Pipeline
 from offload_mcp.router import Router
@@ -35,10 +35,15 @@ def repo(tmp_path):
     return r
 
 
-def build(tmp_path, nodes, **over):
+@pytest.fixture(autouse=True)
+def api_key(monkeypatch):
+    monkeypatch.setenv("LITELLM_API_KEY", "sk-test-secret")
+
+
+def build(tmp_path, gw, **over):
     raw = {
-        "nodes": {n: {"url": f"http://{n}:11434", "max_agent_slots": 2} for n in nodes},
-        "router": {"max_wait_s": 1000},
+        "gateway": {"end_user_id": "offload@test"},
+        "router": {"max_wait_s": 1000, "max_agent_slots": 2, "cooldown_s": 30},
         "telemetry": {"sinks": [{"type": "jsonl", "path": str(tmp_path / "tel.jsonl")}],
                       "counterfactual": {"agent_turns": 4, "tokenizer_factor": 1.0,
                                          "cached_prefix_tokens": 100, "cache_write_tokens": 50}},
@@ -47,7 +52,7 @@ def build(tmp_path, nodes, **over):
         raw.setdefault(k, {}).update(v)
     cfg = Config.model_validate(raw)
     cfg.base_dir = tmp_path
-    be = OllamaBackend(cfg.ollama, make_transport(nodes))
+    be = GatewayBackend(cfg.gateway, make_transport(gw))
     return cfg, Pipeline(cfg, be, Router(cfg, be), Telemetry(cfg))
 
 
@@ -56,18 +61,19 @@ def records(tmp_path):
 
 
 def go(p, repo, **kw):
-    args = dict(task="docs", brief="Add a sentence.", paths=["docs/a.md"], repo=str(repo))
+    args = dict(task="docs", brief="Add a sentence.", paths=["docs/a.md"], repo=str(repo),
+                fallback_model="sonnet")
     args.update(kw)
     return asyncio.run(p.run(**args))
 
 
 def test_retry_then_done_end_to_end(repo, tmp_path):
-    node = FakeNode()
+    node = FakeGateway()
     node.responses = [BAD, GOOD, "[]"]
-    cfg, p = build(tmp_path, {"dgx1": node})
+    cfg, p = build(tmp_path, node)
     res = go(p, repo, job_id="docs-test-1")
     assert res["status"] == "done" and res["route"] == "local" and res["rounds"] == 2
-    assert res["node"] == "dgx1" and res["model"] == "qwen3-coder-next"
+    assert res["node"] == "dgx1" and res["model"] == "qwen3-coder-next" and res["fallback_model"] == "sonnet"
     assert res["summary"] == "added a sentence" and res["patch_path"] is None
     assert "1 file changed, 1 insertion(+), 1 deletion(-)" in res["diffstat"]
     assert res["flagged"] == []
@@ -83,6 +89,17 @@ def test_retry_then_done_end_to_end(repo, tmp_path):
     # telemetry
     (rec,) = records(tmp_path)
     assert rec["job_id"] == "docs-test-1" and rec["route"] == "local" and rec["files"] == 1 and rec["flags"] == 0
+    assert rec["fallback_model"] == "sonnet" and rec["node"] == "dgx1" and rec["nodes"] == ["dgx1"]
+    assert rec["litellm_call_ids"] == ["call-1", "call-2", "call-3"]
+    assert rec["counterfactual"]["model"] == "sonnet"
+    # every gateway call carried the tags the nightly job joins on
+    metas = [json.loads(r.headers["x-litellm-spend-logs-metadata"]) for r in node.requests]
+    assert [(m["job_id"], m["stage"], m["round"], m["fallback_model"]) for m in metas] == [
+        ("docs-test-1", "draft", 1, "sonnet"), ("docs-test-1", "draft", 2, "sonnet"),
+        ("docs-test-1", "critic", 2, "sonnet")]
+    assert node.requests[0].headers["x-litellm-end-user-id"] == "offload@test"
+    assert node.requests[2].headers["x-litellm-tags"] == "offload,docs,critic"
+    assert "sk-test-secret" not in json.dumps(rec)
     assert rec["local"]["calls"] == 3 and rec["local"]["rounds"] == 2
     assert rec["local"]["in"] == 1500 and rec["local"]["out"] == 300
     assert rec["local"]["by_stage"] == {"draft": {"in": 1000, "out": 200}, "critic": {"in": 500, "out": 100}}
@@ -94,9 +111,9 @@ def test_retry_then_done_end_to_end(repo, tmp_path):
 
 
 def test_patch_mode_leaves_tree_untouched(repo, tmp_path):
-    node = FakeNode()
+    node = FakeGateway()
     node.responses = [GOOD, "[]"]
-    cfg, p = build(tmp_path, {"dgx1": node})
+    cfg, p = build(tmp_path, node)
     res = go(p, repo, mode="patch", job_id="pj")
     assert res["status"] == "done" and res["patch_path"] == ".offload/patches/pj.patch"
     assert (repo / "docs" / "a.md").read_text() == ORIG
@@ -107,9 +124,9 @@ def test_patch_mode_leaves_tree_untouched(repo, tmp_path):
 def test_flags_from_critic_and_rules_capped(repo, tmp_path):
     new = GOOD.replace("a new sentence", "a new sentence about the fan curve")
     issue = json.dumps([{"file": "docs/a.md", "quote": "fan curve", "issue": "unsupported", "severity": "medium"}])
-    node = FakeNode()
+    node = FakeGateway()
     node.responses = [new, issue]
-    cfg, p = build(tmp_path, {"dgx1": node})
+    cfg, p = build(tmp_path, node)
     res = go(p, repo)
     assert res["status"] == "done"
     reasons = " | ".join(f["reason"] for f in res["flagged"])
@@ -119,46 +136,158 @@ def test_flags_from_critic_and_rules_capped(repo, tmp_path):
 
 def test_high_severity_critic_retries_then_fails_when_out_of_rounds(repo, tmp_path):
     high = json.dumps([{"file": "docs/a.md", "quote": "x", "issue": "contradicts source", "severity": "high"}])
-    node = FakeNode()
+    node = FakeGateway()
     node.responses = [GOOD, high, GOOD, high]
-    cfg, p = build(tmp_path, {"dgx1": node}, pipeline={"max_rounds": 2})
+    cfg, p = build(tmp_path, node, pipeline={"max_rounds": 2})
     res = go(p, repo)
     assert res["status"] == "failed" and res["retryable"] is False and "high-severity" in res["reason"]
     assert (repo / "docs" / "a.md").read_text() == ORIG          # nothing written
     assert records(tmp_path)[0]["route"] == "failed"
 
 
-def test_busy_emits_telemetry(repo, tmp_path):
-    node = FakeNode()
-    cfg, p = build(tmp_path, {"dgx1": node})
+def test_busy_when_over_max_wait_emits_telemetry(repo, tmp_path):
+    node = FakeGateway()
+    cfg, p = build(tmp_path, node)
     res = go(p, repo, max_wait_s=1)
     assert res["status"] == "busy" and res["route"] == "busy" and res["best_est_wait_s"] > 1
+    assert res["fallback_model"] == "sonnet"
     assert node.chat_calls == []
     (rec,) = records(tmp_path)
     assert rec["route"] == "busy" and rec["local"]["calls"] == 0 and rec["counterfactual"]["in"] == 0
+    assert rec["fallback_model"] == "sonnet" and rec["litellm_call_ids"] == []
 
 
-def test_node_dies_mid_job_retries_on_other_node(repo, tmp_path):
-    n1, n2 = FakeNode(), FakeNode()
-    n1.status_chat = 503
-    n2.responses = [GOOD, "[]"]
-    cfg, p = build(tmp_path, {"dgx1": n1, "dgx2": n2})
+def test_429_is_busy_with_cooldown_then_instant_busy(repo, tmp_path):
+    node = FakeGateway()
+    node.status_chat = 429
+    cfg, p = build(tmp_path, node)
     res = go(p, repo)
-    assert res["status"] == "done" and res["node"] == "dgx2"
-    assert p.router.in_cooldown("dgx1")
+    assert res["status"] == "busy" and "429" in res["reason"]
+    assert [c["model"] for c in node.chat_calls] == ["qwen3-coder-next", "qwen3-coder:30b"]   # tried both groups
+    assert p.router.in_cooldown() and p.router.inflight == 0
+    node.status_chat = 200
+    node.responses = [GOOD, "[]"]
+    again = go(p, repo)
+    assert again["status"] == "busy" and "cooling down" in again["reason"]
+    assert len(node.chat_calls) == 2                          # no new gateway call during the cooldown
+    assert [r["route"] for r in records(tmp_path)] == ["busy", "busy"]
 
 
-def test_only_node_dies_is_failed_retryable(repo, tmp_path):
-    n1 = FakeNode()
-    n1.status_chat = 503
-    cfg, p = build(tmp_path, {"dgx1": n1})
+def test_503_tries_next_model_then_busy(repo, tmp_path):
+    node = FakeGateway()
+    node.status_by_model = {"qwen3-coder-next": 503}
+    node.responses = [GOOD, "[]"]
+    cfg, p = build(tmp_path, node)
     res = go(p, repo)
-    assert res["status"] == "failed" and res["retryable"] is True
+    assert res["status"] == "done" and res["model"] == "qwen3-coder:30b"
+    assert [c["model"] for c in node.chat_calls[:2]] == ["qwen3-coder-next", "qwen3-coder:30b"]
+    assert not p.router.in_cooldown()                         # a model fell through, so no cooldown
+
+    git(repo, "checkout", "--", "docs/a.md")                   # discard the first job's uncommitted edit
+    node2 = FakeGateway()
+    node2.status_chat = 503
+    cfg, p2 = build(tmp_path, node2)
+    res2 = go(p2, repo, job_id="busy-2")
+    assert res2["status"] == "busy" and p2.router.in_cooldown()
+    assert len(node2.chat_calls) == 2
+
+
+def test_gateway_unreachable_before_any_call_is_busy(repo, tmp_path):
+    node = FakeGateway()
+    node.down = True
+    cfg, p = build(tmp_path, node)
+    res = go(p, repo)
+    assert res["status"] == "busy" and "unreachable" in res["reason"] and p.router.in_cooldown()
+
+
+def test_gateway_dies_after_a_call_is_failed_retryable(repo, tmp_path):
+    node = FakeGateway()
+
+    def die(_payload):
+        node.down = True
+        return BAD                                            # round 1 rejected -> round 2 needs the gateway
+
+    node.responses = [die]
+    cfg, p = build(tmp_path, node)
+    res = go(p, repo)
+    assert res["status"] == "failed" and res["retryable"] is True and res["route"] == "failed"
+    rec = records(tmp_path)[0]
+    assert rec["route"] == "failed" and rec["local"]["calls"] == 1
+
+
+def test_4xx_is_failed_not_retryable_with_truncated_body(repo, tmp_path):
+    node = FakeGateway()
+    node.status_chat = 401
+    cfg, p = build(tmp_path, node)
+    res = go(p, repo)
+    assert res["status"] == "failed" and res["retryable"] is False and "401" in res["reason"]
+    assert len(node.chat_calls) == 1 and not p.router.in_cooldown()
+
+
+def test_missing_usage_still_done_with_null_tokens(repo, tmp_path):
+    node = FakeGateway()
+    node.prompt_tokens = None
+    node.responses = [GOOD, "[]"]
+    cfg, p = build(tmp_path, node)
+    res = go(p, repo)
+    assert res["status"] == "done"
+    (rec,) = records(tmp_path)
+    assert rec["local"]["in"] is None and rec["local"]["out"] is None
+    assert rec["counterfactual"]["in"] is None and rec["est_savings_tokens"] is None
+
+
+def test_slots_respected_across_concurrent_jobs(repo, tmp_path):
+    node = FakeGateway()
+    cfg, p = build(tmp_path, node, router={"max_agent_slots": 1})
+
+    async def two():
+        async def slow():
+            async with p.router.acquire("docs", ["qwen3-coder-next"]):
+                await asyncio.sleep(0.2)
+        t = asyncio.create_task(slow())
+        await asyncio.sleep(0.02)
+        res = await p.run(task="docs", brief="b", paths=["docs/a.md"], repo=str(repo), fallback_model="haiku")
+        await t
+        return res
+
+    res = asyncio.run(two())
+    assert res["status"] == "busy" and "slots" in res["reason"] and node.chat_calls == []
+
+
+@pytest.mark.parametrize("bad", ["", "x" * 65, "so nnet", "son/net", "sonnet\n", "söñnet"])
+def test_invalid_fallback_model_fails_before_any_call(repo, tmp_path, bad):
+    node = FakeGateway()
+    cfg, p = build(tmp_path, node)
+    res = go(p, repo, fallback_model=bad)
+    assert res["status"] == "failed" and res["retryable"] is False and "fallback_model" in res["reason"]
+    assert node.chat_calls == []
+    assert records(tmp_path)[0]["fallback_model"] is None
+
+
+@pytest.mark.parametrize("ok", ["haiku", "claude-sonnet-4.5", "opus:4_1", "x" * 64])
+def test_valid_fallback_model_accepted(repo, tmp_path, ok):
+    node = FakeGateway()
+    node.responses = [GOOD, "[]"]
+    cfg, p = build(tmp_path, node)
+    res = go(p, repo, fallback_model=ok)
+    assert res["status"] == "done" and res["fallback_model"] == ok
+    assert records(tmp_path)[0]["counterfactual"]["model"] == ok
+
+
+def test_nodes_recorded_when_calls_land_on_several(repo, tmp_path):
+    node = FakeGateway()
+    node.nodes = ["http://dgx2:11434", "http://dgx3:11434"]
+    node.responses = [GOOD, "[]"]
+    cfg, p = build(tmp_path, node)
+    res = go(p, repo)
+    assert res["node"] == "dgx2"
+    rec = records(tmp_path)[0]
+    assert rec["node"] == "dgx2" and rec["nodes"] == ["dgx2", "dgx3"]
 
 
 def test_refuses_main_and_bad_paths(repo, tmp_path):
-    node = FakeNode()
-    cfg, p = build(tmp_path, {"dgx1": node})
+    node = FakeGateway()
+    cfg, p = build(tmp_path, node)
     git(repo, "checkout", "-q", "main")
     r = go(p, repo)
     assert r["status"] == "failed" and "protected branch" in r["reason"]
@@ -172,7 +301,7 @@ def test_binary_and_oversize_refused(repo, tmp_path):
     (repo / "b.bin").write_bytes(b"\x00\x01")
     git(repo, "add", "-A")
     git(repo, "commit", "-qm", "bin")
-    cfg, p = build(tmp_path, {"dgx1": FakeNode()}, pipeline={"max_file_bytes": 50})
+    cfg, p = build(tmp_path, FakeGateway(), pipeline={"max_file_bytes": 50})
     assert "binary" in go(p, repo, paths=["b.bin"])["reason"]
     assert "too large" in go(p, repo)["reason"]
 
@@ -180,9 +309,9 @@ def test_binary_and_oversize_refused(repo, tmp_path):
 def test_new_file_allowed_and_extra_file_rejected(repo, tmp_path):
     out = "<<<FILE docs/new.md>>>\n# New\n<<<END>>>\n<<<FILE docs/other.md>>>\nx\n<<<END>>>\nSUMMARY: s\n"
     ok = "<<<FILE docs/new.md>>>\n# New\n<<<END>>>\nSUMMARY: created\n"
-    node = FakeNode()
+    node = FakeGateway()
     node.responses = [out, ok, "[]"]
-    cfg, p = build(tmp_path, {"dgx1": node})
+    cfg, p = build(tmp_path, node)
     res = go(p, repo, paths=["docs/new.md"])
     assert res["status"] == "done" and res["rounds"] == 2
     assert (repo / "docs" / "new.md").read_text() == "# New\n"
@@ -196,9 +325,9 @@ def test_flagged_capped_at_30(repo, tmp_path):
     git(repo, "add", "-A")
     git(repo, "commit", "-qm", "big")
     new = orig.replace("line ", "fan line ")
-    node = FakeNode()
+    node = FakeGateway()
     node.responses = [f"<<<FILE docs/big.md>>>\n{new}<<<END>>>\nSUMMARY: s\n", "[]"]
-    cfg, p = build(tmp_path, {"dgx1": node})
+    cfg, p = build(tmp_path, node)
     res = go(p, repo, paths=["docs/big.md"], context_paths=["docs/a.md"])
     assert res["status"] == "done"
     assert len(res["flagged"]) == 30 and res["flagged_truncated"] == 10
