@@ -305,13 +305,54 @@ pytest
 
 Tests fake the Ollama nodes, so no network or GPU is needed. Work on a `feature/<topic>` branch and merge into `integration`.
 
+## Branching and pull requests
+
+```
+feature/* | fix/* | docs/* | chore/* | ci/*  →  integration  →  main
+```
+
+- Work happens on topic branches that merge into `integration`. `main` only accepts pull requests **from `integration`**.
+- Every PR runs **CI**: the test matrix on Python 3.10–3.13 against `mcp` 1.x and 2.x, a stdio smoke test, and a build of the dist and the image.
+- Every PR also runs **PR checks**:
+  - The branch flow above is enforced.
+  - PR titles must use [Conventional Commits](https://www.conventionalcommits.org/) (`feat(router): …`).
+  - Dependency review fails on high-severity advisories.
+  - On PRs into `main`, a warning appears if the package changed without a version bump.
+- Branch rules are kept as code in [`.github/rulesets/`](.github/rulesets):
+  - `main`: no direct pushes, force-pushes or deletion. Merges go through a PR with all checks green.
+  - `integration`: no force-pushes or deletion.
+  - `v*` tags: immutable.
+
+  Apply or update them with (repo admin):
+
+  ```bash
+  for f in .github/rulesets/*.json; do
+    gh api -X POST repos/CodyRWhite/llm-offload/rulesets --input "$f"
+  done
+  ```
+
 ## Releasing
 
-1. Bump the version in `pyproject.toml` and `server.json`.
-2. Tag on `integration`: `git tag vX.Y.Z`.
-3. Push the tag: `git push origin vX.Y.Z`.
+1. On a topic branch, bump the version in `pyproject.toml` and `server.json` (CI fails if they disagree). Merge into `integration`.
+2. Tag the `integration` commit and push the tag: `git tag vX.Y.Z && git push origin vX.Y.Z`.
+3. Open a PR from `integration` to `main` and merge it once the checks are green.
 
-The `v*` tag triggers `.github/workflows/release.yml`, which builds the sdist and wheel, publishes to PyPI with trusted publishing, pushes `ghcr.io/codyrwhite/llm-offload` (`latest` and `vX.Y.Z`), creates the GitHub Release, and publishes to the MCP Registry as `io.github.codyrwhite/llm-offload`. CI runs from `.github/workflows/ci.yml`.
+The `v*` tag triggers `.github/workflows/release.yml`. It checks that the tag matches both version files and that the commit is on `integration`, then reruns CI. After that it:
+
+- builds the sdist and wheel,
+- pushes `ghcr.io/codyrwhite/llm-offload` for amd64 and arm64,
+- creates the GitHub Release, marked as a pre-release while the version is 0.x,
+- publishes to **PyPI** (trusted publishing) and the **MCP Registry** (`io.github.codyrwhite/llm-offload`, GitHub OIDC).
+
+The PyPI and MCP Registry steps run only after this one-time setup:
+
+1. On PyPI, add a [pending trusted publisher](https://docs.pypi.org/trusted-publishers/adding-a-publisher/) with project `llm-offload-mcp`, owner `CodyRWhite`, repository `llm-offload`, workflow `release.yml`, and environment `pypi`.
+2. Create the environment and turn the steps on:
+
+   ```bash
+   gh api -X PUT repos/CodyRWhite/llm-offload/environments/pypi
+   gh variable set PYPI_ENABLED --body true --repo CodyRWhite/llm-offload
+   ```
 
 ## Sponsor
 
