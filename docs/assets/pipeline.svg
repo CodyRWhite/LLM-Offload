@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 420" width="960" height="420" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-labelledby="t d">
+  <title id="t">offload_edit pipeline</title>
+  <desc id="d">Router, Draft, Validate, Critic, with a retry loop back to Draft. Passing output goes to Flag, then Apply, then the result returned to the orchestrator.</desc>
+  <style>
+    .note { fill: #57606a; font-size: 12px; }
+    .ln { stroke: #8b949e; stroke-width: 1.6; fill: none; }
+    .loop { stroke: #d1672a; stroke-width: 1.8; fill: none; stroke-dasharray: 6 5; }
+    .warn { fill: #b9501a; font-size: 12px; font-weight: 600; }
+    .t { fill: #ffffff; font-size: 16px; font-weight: 600; text-anchor: middle; }
+    .s { fill: #ffffff; font-size: 12px; text-anchor: middle; opacity: .92; }
+    @media (prefers-color-scheme: dark) {
+      .note { fill: #9da7b3; }
+      .warn { fill: #f0925a; }
+      .loop { stroke: #f0925a; }
+    }
+  </style>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#8b949e"/></marker>
+    <marker id="o" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#d1672a"/></marker>
+  </defs>
+
+  <!-- retry loop -->
+  <path class="loop" d="M825,90 V50 H365 V90" marker-end="url(#o)"/>
+  <path class="loop" d="M595,50 V90"/>
+  <text class="warn" x="480" y="38" text-anchor="middle">retry: hard error or high-severity issue, errors fed back (max_rounds, default 3)</text>
+
+  <!-- connectors -->
+  <path class="ln" d="M225,130 H275" marker-end="url(#a)"/>
+  <path class="ln" d="M455,130 H505" marker-end="url(#a)"/>
+  <path class="ln" d="M685,130 H735" marker-end="url(#a)"/>
+  <path class="ln" d="M825,170 V250" marker-end="url(#a)"/>
+  <path class="ln" d="M735,290 H685" marker-end="url(#a)"/>
+  <path class="ln" d="M505,290 H455" marker-end="url(#a)"/>
+  <path class="ln" d="M275,290 H225" marker-end="url(#a)"/>
+  <text class="note" x="835" y="215">pass</text>
+
+  <!-- row 1 -->
+  <rect x="45" y="90" width="180" height="80" rx="8" fill="#566573"/>
+  <text class="t" x="135" y="116">Router</text>
+  <text class="s" x="135" y="137">pick node + model</text>
+  <text class="s" x="135" y="154">busy if wait &gt; max_wait_s</text>
+
+  <rect x="275" y="90" width="180" height="80" rx="8" fill="#2f6fdb"/>
+  <text class="t" x="365" y="116">Draft (local)</text>
+  <text class="s" x="365" y="137">full files between</text>
+  <text class="s" x="365" y="154">&lt;&lt;&lt;FILE path&gt;&gt;&gt; markers</text>
+
+  <rect x="505" y="90" width="180" height="80" rx="8" fill="#0b7a75"/>
+  <text class="t" x="595" y="116">Validate</text>
+  <text class="s" x="595" y="137">deterministic, no LLM</text>
+  <text class="s" x="595" y="154">paths, parse, py_compile</text>
+
+  <rect x="735" y="90" width="180" height="80" rx="8" fill="#7048c9"/>
+  <text class="t" x="825" y="116">Critic (local)</text>
+  <text class="s" x="825" y="137">second model reviews</text>
+  <text class="s" x="825" y="154">the diff, returns issues</text>
+
+  <!-- row 2 -->
+  <rect x="735" y="250" width="180" height="80" rx="8" fill="#a95a08"/>
+  <text class="t" x="825" y="276">Flag</text>
+  <text class="s" x="825" y="297">code, shell, config hunks</text>
+  <text class="s" x="825" y="314">patterns, warnings, issues</text>
+
+  <rect x="505" y="250" width="180" height="80" rx="8" fill="#2f7d3b"/>
+  <text class="t" x="595" y="276">Apply</text>
+  <text class="s" x="595" y="297">write: working tree</text>
+  <text class="s" x="595" y="314">patch: patch file only</text>
+
+  <rect x="275" y="250" width="180" height="80" rx="8" fill="#2f6fdb"/>
+  <text class="t" x="365" y="276">Result</text>
+  <text class="s" x="365" y="297">summary, diffstat,</text>
+  <text class="s" x="365" y="314">flagged[]</text>
+
+  <rect x="45" y="250" width="180" height="80" rx="8" fill="#566573"/>
+  <text class="t" x="135" y="276">Orchestrator</text>
+  <text class="s" x="135" y="297">reads flagged hunks,</text>
+  <text class="s" x="135" y="314">commits if satisfied</text>
+
+  <text class="note" x="45" y="375">Out of rounds: status failed, nothing written. Router busy: returned before any drafting; use a cloud subagent.</text>
+  <text class="note" x="45" y="395">Nothing is ever committed or pushed by offload-mcp.</text>
+</svg>

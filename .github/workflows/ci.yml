@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+    branches: [main, integration, "feature/**"]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: test (py${{ matrix.python }}, mcp ${{ matrix.mcp }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.11", "3.12", "3.13"]
+        mcp: ["<2", ">=2"]
+        exclude:
+          # mcp 2.x needs a newer Python; let pip decide, but don't test the oldest combo twice
+          - python: "3.10"
+            mcp: ">=2"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e '.[test]' "mcp${{ matrix.mcp }}"
+          pip list | grep -iE '^(mcp|httpx|pydantic) '
+      - name: Test
+        run: python -m pytest -q
+
+  smoke:
+    name: stdio smoke test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install .
+      - name: Start server and list tools over stdio
+        run: |
+          python - <<'EOF'
+          import asyncio, sys, shutil
+          from mcp import ClientSession, StdioServerParameters
+          from mcp.client.stdio import stdio_client
+          async def main():
+              params = StdioServerParameters(command=shutil.which("offload-mcp"),
+                                             args=["--config", "config/offload.example.yaml"])
+              async with stdio_client(params) as (r, w):
+                  async with ClientSession(r, w) as s:
+                      await s.initialize()
+                      names = sorted(t.name for t in (await s.list_tools()).tools)
+                      print(names)
+                      assert names == ["offload_edit", "offload_report", "offload_status"], names
+          asyncio.run(main())
+          EOF
+
+  build:
+    name: build dist + image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install build twine
+      - run: python -m build
+      - run: twine check --strict dist/*
+      - name: README carries the MCP Registry ownership marker
+        run: |
+          grep -q 'mcp-name: io.github.codyrwhite/llm-offload' README.md
+      - name: Versions agree (pyproject, server.json)
+        run: |
+          PY=$(python -c "import tomllib;print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
+          SJ=$(python -c "import json;d=json.load(open('server.json'));print(d['version'], d['packages'][0]['version'])")
+          echo "pyproject=$PY server.json=$SJ"
+          [ "$SJ" = "$PY $PY" ]
+      - uses: docker/setup-buildx-action@v3
+      - name: Build image (no push)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          tags: llm-offload:ci
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
