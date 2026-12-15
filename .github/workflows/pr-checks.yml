@@ -1,0 +1,77 @@
+name: PR checks
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  branch-flow:
+    name: branch flow
+    runs-on: ubuntu-latest
+    steps:
+      - name: Enforce feature/* → integration → main
+        env:
+          BASE: ${{ github.base_ref }}
+          HEAD: ${{ github.head_ref }}
+          SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+        run: |
+          echo "PR: $HEAD -> $BASE (same repo: $SAME_REPO)"
+          case "$BASE" in
+            main)
+              [ "$HEAD" = "integration" ] && [ "$SAME_REPO" = "true" ] \
+                || { echo "::error::main only accepts PRs from integration"; exit 1; } ;;
+            integration)
+              [[ "$HEAD" =~ ^(feature|fix|docs|chore|ci)/ ]] || [ "$SAME_REPO" != "true" ] \
+                || { echo "::error::integration accepts feature/*, fix/*, docs/*, chore/*, ci/* branches"; exit 1; } ;;
+          esac
+
+  pr-title:
+    name: PR title
+    runs-on: ubuntu-latest
+    steps:
+      - name: Conventional Commits title
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          re='^(feat|fix|docs|chore|ci|refactor|test|perf|build|release)(\([a-z0-9._/-]+\))?!?: .+'
+          [[ "$TITLE" =~ $re ]] || { echo "::error::title must look like 'feat(router): ...' (got: $TITLE)"; exit 1; }
+
+  release-ready:
+    name: release ready
+    if: github.base_ref == 'main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Version bumped if the package changed
+        run: |
+          git fetch origin main
+          if git diff --quiet origin/main...HEAD -- offload_mcp pyproject.toml Dockerfile; then
+            echo "no package changes"; exit 0
+          fi
+          old=$(git show origin/main:pyproject.toml | python3 -c "import sys,tomllib;print(tomllib.loads(sys.stdin.read())['project']['version'])")
+          new=$(python3 -c "import tomllib;print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
+          echo "main=$old pr=$new"
+          python3 - "$old" "$new" <<'EOF'
+          import sys
+          o, n = (tuple(int(x) for x in v.split(".")[:3]) for v in sys.argv[1:])
+          if n <= o:
+              print(f"::warning::package changed but version not bumped ({'.'.join(sys.argv[1:])})")
+          EOF
+
+  dependency-review:
+    name: dependency review
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/dependency-review-action@v4
+        with:
+          fail-on-severity: high
+          comment-summary-in-pr: on-failure
