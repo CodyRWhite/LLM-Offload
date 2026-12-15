@@ -1,0 +1,32 @@
+# LiteLLM gateway for Open WebUI (humans). Runs on a VM off the DGX boxes.
+# Start: LITELLM_MASTER_KEY=... litellm --config deploy/litellm.config.yaml
+# Three models x three nodes; requests for a model_name spread across its nodes.
+# Verify tags with `ollama list` on the nodes.
+model_list:
+  # qwen3-coder-next
+  - model_name: qwen3-coder-next
+    litellm_params: {model: ollama_chat/qwen3-coder-next, api_base: "http://dgx1:11434"}
+  - model_name: qwen3-coder-next
+    litellm_params: {model: ollama_chat/qwen3-coder-next, api_base: "http://dgx2:11434"}
+  - model_name: qwen3-coder-next
+    litellm_params: {model: ollama_chat/qwen3-coder-next, api_base: "http://dgx3:11434"}
+  # qwen3-coder:30b
+  - model_name: qwen3-coder:30b
+    litellm_params: {model: "ollama_chat/qwen3-coder:30b", api_base: "http://dgx1:11434"}
+  - model_name: qwen3-coder:30b
+    litellm_params: {model: "ollama_chat/qwen3-coder:30b", api_base: "http://dgx2:11434"}
+  - model_name: qwen3-coder:30b
+    litellm_params: {model: "ollama_chat/qwen3-coder:30b", api_base: "http://dgx3:11434"}
+  # qwen3:32b
+  - model_name: qwen3:32b
+    litellm_params: {model: "ollama_chat/qwen3:32b", api_base: "http://dgx1:11434"}
+  - model_name: qwen3:32b
+    litellm_params: {model: "ollama_chat/qwen3:32b", api_base: "http://dgx2:11434"}
+  - model_name: qwen3:32b
+    litellm_params: {model: "ollama_chat/qwen3:32b", api_base: "http://dgx3:11434"}
+
+router_settings:
+  routing_strategy: least-busy
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
