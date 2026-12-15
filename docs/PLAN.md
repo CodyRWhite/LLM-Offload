@@ -123,7 +123,7 @@ One JSON record per job, sent to every configured sink (JSONL file by default, o
   - `cache_write = cache_write_tokens` per job
 - **cloud_overhead** — orchestrator's cost to call the tool and read the result, estimated as `len(args)/4` in and `len(result)/4` out. For real numbers, join on `job_id` with Claude Code OpenTelemetry (`CLAUDE_CODE_ENABLE_TELEMETRY=1`, token usage by type: input/output/cacheRead/cacheCreation).
 - **Prices** in `config/prices.yaml` (USD per million tokens per model and token type, keyed by `fallback_model`). Prices ship empty — fill from the official pricing page; any missing price makes the dollar fields `null`, token fields still populate. On a Pro/Max plan the real currency is usage limits; dollars are a proxy.
-- Local models show $0 in LiteLLM unless you give them a price. Set `input_cost_per_token`/`output_cost_per_token` equal to a cloud model's only if you want the dashboard to show "cloud cost avoided".
+- Local models stay at $0 in LiteLLM by decision: no per-token prices on them. Savings come only from the orchestrator's nightly pulse.
 - Busy and failed jobs are recorded too (`route`), so fallback rate is measurable.
 
 ## 7. Orchestrator integration (summary — full brief in HANDOFF.md)
