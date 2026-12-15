@@ -1,0 +1,171 @@
+"""Git preconditions, path safety and applying results. Never commits, never pushes."""
+from __future__ import annotations
+
+import os
+import posixpath
+import re
+import subprocess
+from pathlib import Path
+
+from .flags import build_hunks, count_changes
+
+JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+PATCH_DIR = ".offload/patches"
+
+
+class GitOpsError(Exception):
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _git(root: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    r = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True,
+                       stdin=subprocess.DEVNULL, timeout=30)
+    if check and r.returncode != 0:
+        raise GitOpsError(f"git {' '.join(args[:2])} failed: {r.stderr.strip()[:200]}")
+    return r
+
+
+def resolve_repo(repo: str) -> Path:
+    p = Path(repo).expanduser()
+    if not p.is_dir():
+        raise GitOpsError(f"repo is not a directory: {repo}")
+    root = p.resolve()
+    r = _git(root, "rev-parse", "--show-toplevel", check=False)
+    if r.returncode != 0:
+        raise GitOpsError(f"not a git repository: {repo}")
+    top = Path(r.stdout.strip()).resolve()
+    if root != top and top not in root.parents:
+        raise GitOpsError("repo path is outside its git work tree")
+    return root
+
+
+def validate_job_id(job_id: str) -> None:
+    if not JOB_ID_RE.match(job_id):
+        raise GitOpsError("invalid job_id (use letters, digits, '.', '_', '-')")
+
+
+def current_branch(root: Path) -> str:
+    r = _git(root, "rev-parse", "--abbrev-ref", "HEAD", check=False)
+    if r.returncode != 0:
+        raise GitOpsError("cannot determine current branch (no commits yet?)")
+    return r.stdout.strip()
+
+
+def safe_path(root: Path, rel: str, allowed: set[str] | list[str] | None = None) -> Path:
+    """Resolve `rel` inside `root`. Rejects absolute paths, '..' escapes, symlink escapes,
+    .git internals, and (when `allowed` is given) anything not listed."""
+    if not rel or "\x00" in rel:
+        raise GitOpsError(f"invalid path: {rel!r}")
+    norm = posixpath.normpath(rel.replace("\\", "/"))
+    if posixpath.isabs(norm) or re.match(r"^[A-Za-z]:", norm):
+        raise GitOpsError(f"absolute path not allowed: {rel}")
+    if norm == ".." or norm.startswith("../"):
+        raise GitOpsError(f"path escapes repo: {rel}")
+    if norm == ".git" or norm.startswith(".git/"):
+        raise GitOpsError(f"path inside .git not allowed: {rel}")
+    if allowed is not None and norm not in {posixpath.normpath(a) for a in allowed}:
+        raise GitOpsError(f"path not in allowed paths: {rel}")
+    full = (root / norm).resolve()   # follows symlinks for every existing component
+    if full != root and root not in full.parents:
+        raise GitOpsError(f"path escapes repo (symlink?): {rel}")
+    return full
+
+
+def read_text(root: Path, rel: str, max_bytes: int) -> str | None:
+    """UTF-8 text of a repo file, or None if it does not exist."""
+    p = safe_path(root, rel)
+    if not p.exists():
+        return None
+    if not p.is_file():
+        raise GitOpsError(f"not a regular file: {rel}")
+    size = p.stat().st_size
+    if size > max_bytes:
+        raise GitOpsError(f"file too large: {rel} ({size} bytes > {max_bytes})")
+    data = p.read_bytes()
+    if b"\x00" in data:
+        raise GitOpsError(f"binary file refused: {rel}")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise GitOpsError(f"file is not valid UTF-8: {rel}") from None
+
+
+def check_preconditions(root: Path, paths: list[str], protected: list[str]) -> str:
+    """Branch is not protected and target paths have no uncommitted changes. Returns the branch."""
+    branch = current_branch(root)
+    if branch == "HEAD":
+        raise GitOpsError("detached HEAD: check out a feature branch first")
+    if branch in protected:
+        raise GitOpsError(f"refusing to run on protected branch '{branch}'")
+    for rel in paths:
+        safe_path(root, rel)
+    r = _git(root, "status", "--porcelain", "--untracked-files=all", "--", *paths)
+    if r.stdout.strip():
+        dirty = [ln[3:] for ln in r.stdout.splitlines()][:5]
+        raise GitOpsError("target paths have uncommitted changes: " + ", ".join(dirty))
+    return branch
+
+
+def _ensure_excluded(root: Path) -> None:
+    """Keep .offload/ out of `git status` via .git/info/exclude (local only, not a commit)."""
+    r = _git(root, "rev-parse", "--git-path", "info/exclude", check=False)
+    if r.returncode != 0:
+        return
+    p = Path(r.stdout.strip())
+    p = p if p.is_absolute() else root / p
+    try:
+        existing = p.read_text(encoding="utf-8") if p.exists() else ""
+        if ".offload/" not in existing.splitlines():
+            p.parent.mkdir(parents=True, exist_ok=True)
+            with p.open("a", encoding="utf-8") as fh:
+                fh.write(("" if existing.endswith("\n") or not existing else "\n") + ".offload/\n")
+    except OSError:
+        pass
+
+
+def apply_write(root: Path, files: dict[str, str], allowed: list[str]) -> None:
+    for rel, text in files.items():
+        full = safe_path(root, rel, allowed)
+        full.parent.mkdir(parents=True, exist_ok=True)
+        full = safe_path(root, rel, allowed)   # re-check after mkdir
+        with open(full, "w", encoding="utf-8", newline="") as fh:
+            fh.write(text)
+
+
+def write_patch(root: Path, job_id: str, patch_text: str) -> str:
+    validate_job_id(job_id)
+    d = safe_path(root, PATCH_DIR)
+    d.mkdir(parents=True, exist_ok=True)
+    _ensure_excluded(root)
+    out = safe_path(root, f"{PATCH_DIR}/{job_id}.patch")
+    out.write_text(patch_text, encoding="utf-8")
+    return f"{PATCH_DIR}/{job_id}.patch"
+
+
+def _stat_line(path: str, add: int, dele: int) -> str:
+    return f" {path} | {add + dele} {'+' * min(add, 30)}{'-' * min(dele, 30)}"
+
+
+def diffstat(root: Path, changes: dict[str, tuple[str | None, str]], mode: str) -> str:
+    """Compact diffstat. write mode: `git diff --stat` for tracked files; new files and
+    patch mode are computed from the diff."""
+    counts = {p: count_changes(build_hunks(o, n)) for p, (o, n) in changes.items()}
+    lines: dict[str, str] = {}
+    if mode == "write":
+        tracked = [p for p, (o, _n) in changes.items() if o is not None]
+        if tracked:
+            r = _git(root, "diff", "--stat=72", "--", *tracked, check=False)
+            if r.returncode == 0:
+                body = [ln for ln in r.stdout.splitlines() if "|" in ln]
+                for p, ln in zip(tracked, body):
+                    lines[p] = ln.rstrip()
+    out = [lines.get(p) or _stat_line(p, *counts[p]) + ("  (new)" if changes[p][0] is None else "")
+           for p in changes]
+    add = sum(a for a, _ in counts.values())
+    dele = sum(d for _, d in counts.values())
+    n = len(changes)
+    out.append(f" {n} file{'s' if n != 1 else ''} changed, {add} insertion{'s' if add != 1 else ''}(+), "
+               f"{dele} deletion{'s' if dele != 1 else ''}(-)")
+    return "\n".join(out)
