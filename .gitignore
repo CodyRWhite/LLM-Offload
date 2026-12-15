@@ -1,0 +1,6 @@
+.offload/
+__pycache__/
+.pytest_cache/
+*.egg-info/
+config/offload.yaml
+config/prices.yaml
