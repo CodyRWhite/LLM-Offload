@@ -156,7 +156,13 @@ Then write one outcome line: `offload_done`, `offload_fallback` (busy or failed,
    - Any task type or `fallback_model` bucket with a redo rate above about 25 % or a net saving ≤ 0 over 7 days: recommend disabling it.
    - Any day where more than half the jobs fell back: possible cluster capacity issue.
 
-### 5. Merge
+### 5. Merge and first release
+
+**Decisions already made by Cody (don't reopen):**
+- License stays MIT.
+- **No release until bring-up passes.** Tag `v0.1.0` only after the gateway checks, the 5 sequential jobs, the parallel jobs, a forced fallback and one nightly pulse have all succeeded on real data. Report the results to Cody before tagging.
+- **Local models stay at $0 in LiteLLM.** Don't set `input_cost_per_token`/`output_cost_per_token` on them. The nightly pulse is the only source of savings figures.
+
 
 When the bring-up and step 4 work (one nightly pulse ran with real data): PR your orchestrator feature branch into `integration`, push it, and update the workboard.
 
