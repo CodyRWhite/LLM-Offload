@@ -4,11 +4,8 @@
 # Three models x three nodes; requests for a model_name spread across its nodes.
 # Verify tags with `ollama list` on the nodes.
 #
-# Cost: local models have no price, so LiteLLM's dashboard shows $0 for them. Give a local model an
-# input_cost_per_token / output_cost_per_token equal to a cloud model's price ONLY if you want the dashboard
-# to show "cloud cost avoided"; otherwise leave them unset ($0). Example (add under litellm_params):
-#   input_cost_per_token: <cloud price per token>
-#   output_cost_per_token: <cloud price per token>
+# Cost: local models are deliberately left unpriced ($0). Savings are calculated by the
+# orchestrator's nightly pulse at each job's fallback_model rates; don't set per-token costs here.
 model_list:
   # qwen3-coder-next
   - model_name: qwen3-coder-next
