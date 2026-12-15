@@ -1,40 +1,95 @@
-"""Async client for the native Ollama API (/api/chat, /api/ps)."""
+"""Async client for a LiteLLM proxy (OpenAI-compatible /v1/chat/completions).
+
+offload-mcp talks only to the gateway; LiteLLM picks the node.
+"""
 from __future__ import annotations
 
+import json
+import logging
+import os
+import socket
+import time
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlparse
 
 try:  # real httpx on target hosts
     import httpx
 except ImportError:  # pragma: no cover - sandbox without httpx
     import httpx2 as httpx  # type: ignore[no-redef]
 
-from .config import OllamaCfg
+from .config import GatewayCfg
+
+log = logging.getLogger("offload.backend")
+
+H_NODE = "x-litellm-model-api-base"
+H_MODEL_ID = "x-litellm-model-id"
+H_DURATION = "x-litellm-response-duration-ms"
+H_CALL_ID = "x-litellm-call-id"
+BODY_LIMIT = 300
 
 
 class BackendError(Exception):
-    """Unexpected response from a node (non-503 HTTP error, bad JSON)."""
+    """Unexpected gateway response (5xx other than 503, bad JSON). Retryable."""
 
 
 class BusyError(BackendError):
-    """Node answered 503 (queue full)."""
+    """Gateway answered 429 or 503 (no capacity)."""
 
 
-class NodeDownError(BackendError):
+class GatewayDownError(BackendError):
     """Connect error / timeout / network failure."""
+
+
+class JobFailedError(BackendError):
+    """4xx other than 429 (bad request, auth, unknown model) or missing key. Not retryable."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+@dataclass
+class CallMeta:
+    """Per-call tags sent to LiteLLM so spend logs can be joined back to a job."""
+
+    job_id: str
+    task: str
+    stage: str                 # "draft" | "critic"
+    round: int
+    fallback_model: str | None
 
 
 @dataclass
 class ChatResult:
     text: str
-    prompt_eval_count: int = 0
-    eval_count: int = 0
-    eval_duration: int = 0     # ns
-    total_duration: int = 0    # ns
+    model: str                         # LiteLLM model group requested
+    prompt_tokens: int | None = None   # None: gateway returned no usage
+    completion_tokens: int | None = None
+    node: str | None = None            # host part of x-litellm-model-api-base
+    model_id: str | None = None
+    duration_ms: float | None = None   # x-litellm-response-duration-ms
+    call_id: str | None = None
+    wall_s: float = 0.0
 
 
-class OllamaBackend:
-    def __init__(self, cfg: OllamaCfg, transport: Any = None) -> None:
+def default_end_user_id() -> str:
+    return f"offload@{socket.gethostname()}"
+
+
+def _node_host(api_base: str | None) -> str | None:
+    if not api_base:
+        return None
+    u = urlparse(api_base if "//" in api_base else "//" + api_base)
+    return u.hostname or None
+
+
+def _opt_int(v: Any) -> int | None:
+    return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
+
+
+class GatewayBackend:
+    def __init__(self, cfg: GatewayCfg, transport: Any = None) -> None:
         self.cfg = cfg
         self._transport = transport
         self._client: Any = None
@@ -43,7 +98,7 @@ class OllamaBackend:
         if self._client is None:
             self._client = httpx.AsyncClient(
                 transport=self._transport,
-                timeout=httpx.Timeout(self.cfg.request_timeout_s, connect=self.cfg.connect_timeout_s),
+                timeout=httpx.Timeout(self.cfg.timeout_s, connect=self.cfg.connect_timeout_s),
             )
         return self._client
 
@@ -52,47 +107,75 @@ class OllamaBackend:
             await self._client.aclose()
             self._client = None
 
-    async def _request(self, method: str, url: str, **kw: Any) -> Any:
+    @property
+    def base_url(self) -> str:
+        return self.cfg.url.rstrip("/")
+
+    def _api_key(self) -> str:
+        key = os.environ.get(self.cfg.api_key_env, "").strip()
+        if not key:
+            raise JobFailedError(f"gateway API key env var {self.cfg.api_key_env} is not set")
+        return key
+
+    def _headers(self, meta: CallMeta) -> dict[str, str]:
+        metadata = {"job_id": meta.job_id, "task": meta.task, "stage": meta.stage,
+                    "round": meta.round, "fallback_model": meta.fallback_model}
+        return {
+            "Authorization": f"Bearer {self._api_key()}",
+            "x-litellm-end-user-id": self.cfg.end_user_id or default_end_user_id(),
+            "x-litellm-spend-logs-metadata": json.dumps(metadata, separators=(",", ":")),
+            "x-litellm-tags": f"offload,{meta.task},{meta.stage}",
+        }
+
+    async def liveliness(self, timeout_s: float = 2.0) -> bool:
+        """Cheap reachability check: GET {url}/health/liveliness."""
         try:
-            resp = await self._get_client().request(method, url, **kw)
+            r = await self._get_client().get(self.base_url + "/health/liveliness", timeout=timeout_s)
+        except Exception as e:
+            log.debug("gateway liveliness failed: %s", e)
+            return False
+        return r.status_code == 200
+
+    async def chat(self, model: str, messages: list[dict[str, str]], meta: CallMeta) -> ChatResult:
+        url = self.base_url + "/v1/chat/completions"
+        payload: dict[str, Any] = {"model": model, "messages": messages, "stream": False,
+                                   "temperature": self.cfg.temperature, **self.cfg.extra_body}
+        headers = self._headers(meta)
+        t0 = time.monotonic()
+        try:
+            resp = await self._get_client().post(url, json=payload, headers=headers)
         except (httpx.ConnectError, httpx.TimeoutException, httpx.NetworkError) as e:
-            raise NodeDownError(f"{url}: {type(e).__name__}: {e}") from e
+            raise GatewayDownError(f"{url}: {type(e).__name__}: {e}") from e
         except httpx.HTTPError as e:
             raise BackendError(f"{url}: {type(e).__name__}: {e}") from e
-        if resp.status_code == 503:
-            raise BusyError(f"{url}: 503 busy")
-        if resp.status_code >= 400:
-            raise BackendError(f"{url}: HTTP {resp.status_code}: {resp.text[:200]}")
+        wall = time.monotonic() - t0
+        code = resp.status_code
+        if code in (429, 503):
+            raise BusyError(f"{model}: HTTP {code}")
+        if 400 <= code < 500:
+            raise JobFailedError(f"gateway rejected the request: HTTP {code} for model {model}: "
+                                 f"{resp.text[:BODY_LIMIT]}")
+        if code >= 400:
+            raise BackendError(f"{url}: HTTP {code}: {resp.text[:BODY_LIMIT]}")
         try:
-            return resp.json()
-        except ValueError as e:
-            raise BackendError(f"{url}: invalid JSON") from e
+            data = resp.json()
+            text = data["choices"][0]["message"]["content"]
+        except (ValueError, KeyError, IndexError, TypeError) as e:
+            raise BackendError(f"{url}: malformed completion response ({type(e).__name__})") from e
 
-    async def chat(self, base_url: str, model: str, messages: list[dict[str, str]]) -> ChatResult:
-        options: dict[str, Any] = {
-            "num_ctx": self.cfg.num_ctx,
-            "temperature": self.cfg.temperature,
-            **self.cfg.extra_options,
-        }
-        payload = {"model": model, "messages": messages, "stream": False, "options": options}
-        data = await self._request("POST", base_url.rstrip("/") + "/api/chat", json=payload)
-        msg = data.get("message") or {}
-        if "content" not in msg:
-            raise BackendError(f"{base_url}: response has no message.content")
+        usage = data.get("usage") if isinstance(data, dict) else None
+        usage = usage if isinstance(usage, dict) else {}
+        pt, ct = _opt_int(usage.get("prompt_tokens")), _opt_int(usage.get("completion_tokens"))
+        if pt is None or ct is None:
+            log.warning("gateway response for %s has no usable usage block; tokens recorded as null", model)
+        h = resp.headers
+        dur = h.get(H_DURATION)
+        try:
+            duration_ms = float(dur) if dur is not None else None
+        except ValueError:
+            duration_ms = None
         return ChatResult(
-            text=msg["content"] or "",
-            prompt_eval_count=int(data.get("prompt_eval_count") or 0),
-            eval_count=int(data.get("eval_count") or 0),
-            eval_duration=int(data.get("eval_duration") or 0),
-            total_duration=int(data.get("total_duration") or 0),
+            text=text or "", model=model, prompt_tokens=pt, completion_tokens=ct,
+            node=_node_host(h.get(H_NODE)), model_id=h.get(H_MODEL_ID), duration_ms=duration_ms,
+            call_id=h.get(H_CALL_ID), wall_s=wall,
         )
-
-    async def ps(self, base_url: str) -> list[str]:
-        """Names of models currently loaded on the node."""
-        data = await self._request("GET", base_url.rstrip("/") + "/api/ps")
-        names: list[str] = []
-        for m in data.get("models") or []:
-            n = m.get("name") or m.get("model")
-            if n:
-                names.append(n)
-        return names

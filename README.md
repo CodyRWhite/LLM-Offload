@@ -18,24 +18,25 @@
 <!-- mcp-name: io.github.codyrwhite/llm-offload -->
 
 <p align="center">
-  <img src="docs/assets/architecture.svg" alt="Architecture: Claude orchestrator calls offload-mcp over stdio, which drives three Ollama nodes; Open WebUI reaches the same nodes through LiteLLM" width="900">
+  <img src="docs/assets/architecture.svg" alt="Architecture: Claude orchestrator calls offload-mcp over stdio, which calls a LiteLLM gateway that load-balances three Ollama nodes; Open WebUI uses the same gateway" width="900">
 </p>
 
 ## Why
 
 Cloud tokens are expensive, and a lot of what an agent spends them on is routine: rewriting a README after a feature lands, updating docstrings, making a small, well-specified edit. That work does not need a frontier model. It needs a decent local one and someone checking the risky parts.
 
-`llm-offload` is an MCP server (`offload-mcp`) that hands that bounded work to Ollama nodes you own, for example Qwen models on a few GPU boxes. The cloud model only plans the job and reviews the hunks the pipeline flagged. It passes file **paths, not contents**, so the tokens it spends stay small. Package name on PyPI is `llm-offload-mcp`, the import package is `offload_mcp`, and the command is `offload-mcp`.
+`llm-offload` is an MCP server (`offload-mcp`) that hands that bounded work to local models you own, for example Qwen models on a few GPU boxes, through a [LiteLLM](https://github.com/BerriAI/litellm) proxy. The cloud model only plans the job and reviews the hunks the pipeline flagged. It passes file **paths, not contents**, so the tokens it spends stay small. Package name on PyPI is `llm-offload-mcp`, the import package is `offload_mcp`, and the command is `offload-mcp`.
 
 ## Features
 
 - Three MCP tools: capacity check, edit, and a debug report.
-- Capacity-aware router: picks the node and model with the lowest estimated wait, learns real tokens/sec per node and model (EWMA), caps agent concurrency per node to leave headroom for people.
+- Gateway-only: talks to a LiteLLM proxy (OpenAI-compatible API), never to the nodes. LiteLLM picks the node; every call is tagged so it shows up in LiteLLM's spend logs.
+- Capacity-aware admission control: a slot cap per process, a learned tokens/sec per model (EWMA) for wait estimates, a cooldown after the gateway says 429/503, and a model preference list per task.
 - Draft, deterministic validation, local critic, bounded retry, then flagging. Models return whole files and the server computes the diff itself.
 - Always flags what matters: code fences, shell commands, config blocks, hardware-sensitive patterns, every validator warning and critic issue.
 - Safe by construction: path allowlist, refuses `main`/`integration`, never commits or pushes, holds no Anthropic API key.
 - `busy` / `failed` results tell the orchestrator to fall back to a cloud subagent with the same brief.
-- Per-job telemetry (JSONL and/or webhook) with a counterfactual estimate of what the cloud would have cost.
+- Per-job telemetry (JSONL and/or webhook) with LiteLLM call IDs and a token-level counterfactual priced as the cloud model you pass as `fallback_model`.
 - stdio by default, `streamable-http` available. Docker image included.
 
 ## How it works
@@ -44,7 +45,7 @@ Cloud tokens are expensive, and a lot of what an agent spends them on is routine
   <img src="docs/assets/pipeline.svg" alt="Pipeline: Router, Draft, Validate, Critic with a retry loop, then Flag, Apply and the result" width="900">
 </p>
 
-1. **Router.** Candidates are the nodes that are up, crossed with the task's model preference list and filtered to models actually loaded (`/api/ps`). Nodes in cooldown or at `max_agent_slots` are skipped. The lowest estimated wait wins. If it exceeds `max_wait_s` the job returns `busy` immediately (optionally polling for `queue_wait_s` first).
+1. **Router.** Admission control in front of the gateway. During a cooldown, or with all `max_agent_slots` in use, or when the estimated wait `(inflight + 1) * expected_tokens / tps` exceeds `max_wait_s`, the job returns `busy` immediately (optionally polling for `queue_wait_s` first). Otherwise it tries the task's first model group; on 429/503 it tries the next, and if all are busy it starts the cooldown and returns `busy`. LiteLLM chooses the node.
 2. **Draft.** The local model gets the brief, context files and target files, and returns every changed file in full between `<<<FILE path>>>` / `<<<END>>>` markers. Whole files, because small models write broken diffs.
 3. **Validate.** Plain code, no LLM. Hard errors trigger a retry: file outside `paths`, unparsable output, unbalanced fences, `.py` failing `py_compile`, `.sh` failing `bash -n`, invalid JSON/YAML, a docs file shrinking by more than 60 percent. Soft findings (missing relative links, backticked paths that do not exist, unknown commands in code blocks) become flags.
 4. **Critic.** A second, local pass reviews the diff against the context files and returns JSON issues. High severity sends the job back to Draft with the issues attached; the rest become flags.
@@ -55,7 +56,7 @@ Cloud tokens are expensive, and a lot of what an agent spends them on is routine
 
 ## Quick start
 
-You need an Ollama node reachable over the network with the models from your config loaded (`ollama ps`). Start with one node.
+You need a LiteLLM proxy reachable over the network, serving the model group names from your config, and a virtual key for this host exported as `LITELLM_API_KEY`. See [deploy/README.md](deploy/README.md) to set one up.
 
 ### pip
 
@@ -82,7 +83,7 @@ The image runs `offload-mcp` over stdio and reads `$OFFLOAD_CONFIG` (default `/c
 
 ```bash
 curl -O https://raw.githubusercontent.com/CodyRWhite/llm-offload/integration/config/offload.example.yaml
-mv offload.example.yaml offload.yaml        # edit node URLs and model tags
+mv offload.example.yaml offload.yaml        # edit gateway.url and the model group names
 ```
 
 Config path resolution: `--config`, then `$OFFLOAD_CONFIG`, then `config/offload.yaml`.
@@ -102,10 +103,11 @@ claude mcp add offload --scope user -- \
     -v /home/me/src:/home/me/src \
     -v /path/to/config:/config:ro \
     -v offload-telemetry:/data \
+    -e LITELLM_API_KEY \
     ghcr.io/codyrwhite/llm-offload:latest --config /config/offload.yaml
 ```
 
-Point the JSONL sink at `/data/telemetry.jsonl` in that config; the config mount is read-only. The container must be able to resolve and reach your Ollama hosts.
+Point the JSONL sink at `/data/telemetry.jsonl` in that config; the config mount is read-only. The container must be able to reach the gateway, and `LITELLM_API_KEY` must be passed in (`-e LITELLM_API_KEY`).
 
 ### Other MCP clients
 
@@ -126,12 +128,14 @@ Everything lives in one YAML file; relative paths resolve against the file's dir
 
 | Section | Key | Meaning |
 |---|---|---|
-| `nodes` | `<name>: {url, max_agent_slots}` | Ollama endpoints; slots reserved for agents, the rest is headroom for humans |
-| `models` | `draft.docs`, `draft.code`, `critic` | Preference lists, best first. Tags must match `ollama list` |
-| `models` | `default_tps` | Seed tokens/sec until the EWMA learns real values |
-| `ollama` | `num_ctx`, `temperature`, `request_timeout_s` | Sent with every `/api/chat` |
+| `gateway` | `url`, `timeout_s` | The LiteLLM proxy. Calls go to `POST {url}/v1/chat/completions` |
+| `gateway` | `api_key_env` | Name of the env var holding the virtual key (default `LITELLM_API_KEY`). The key never goes in the file |
+| `gateway` | `end_user_id` | Sent as `x-litellm-end-user-id`; default `offload@<hostname>` |
+| `models` | `draft.docs`, `draft.code`, `critic` | Preference lists, best first. LiteLLM model group names (`model_name` in the gateway config) |
+| `router` | `max_agent_slots` | Concurrent gateway calls per offload-mcp process; the rest is headroom for humans |
 | `router` | `max_wait_s`, `queue_wait_s` | Busy threshold, and how long to poll for a free slot |
-| `router` | `cooldown_s`, `max_node_retries` | Node skipped after a 503 or connection error; cross-node retries |
+| `router` | `cooldown_s` | After a 429/503 or connection error, new jobs return `busy` immediately for this long |
+| `router` | `expected_tokens`, `default_tps` | Inputs to the wait estimate; `default_tps` seeds tokens/sec until the EWMA learns real values |
 | `pipeline` | `max_rounds`, `critic_enabled` | Draft rounds; critic on/off |
 | `pipeline` | `protected_branches` | Default `[main, integration]`; jobs refuse to run there |
 | `pipeline` | `flag_patterns` | Regexes always flagged for cloud review |
@@ -142,27 +146,25 @@ Everything lives in one YAML file; relative paths resolve against the file's dir
 <summary>Full example config (config/offload.example.yaml)</summary>
 
 ```yaml
-nodes:
-  dgx1: {url: "http://dgx1:11434", max_agent_slots: 1}
-  dgx2: {url: "http://dgx2:11434", max_agent_slots: 1}
-  dgx3: {url: "http://dgx3:11434", max_agent_slots: 1}
+gateway:
+  url: "http://litellm:4000"
+  api_key_env: LITELLM_API_KEY      # name of the env var, never the key itself
+  timeout_s: 900
 
 models:
   draft:
     docs: ["qwen3-coder-next", "qwen3-coder:30b"]
     code: ["qwen3-coder-next", "qwen3-coder:30b"]
   critic: ["qwen3:32b"]
-  default_tps: {"qwen3-coder-next": 40, "qwen3-coder:30b": 35, "qwen3:32b": 8}
-  default_tps_fallback: 20
-
-ollama: {num_ctx: 32768, temperature: 0.2, request_timeout_s: 900, connect_timeout_s: 5}
 
 router:
+  max_agent_slots: 4
   max_wait_s: 120
   queue_wait_s: 0
-  cooldown_s: 60
-  max_node_retries: 1
+  cooldown_s: 30
   expected_tokens: {docs: 3000, code: 3000, critic: 800}
+  default_tps: {"qwen3-coder-next": 40, "qwen3-coder:30b": 35, "qwen3:32b": 8}
+  default_tps_fallback: 20
 
 pipeline:
   max_rounds: 3
@@ -179,8 +181,7 @@ telemetry:
   sinks:
     - {type: jsonl, path: ".offload/telemetry.jsonl"}
     # - {type: http, url: "http://metrics.example/offload", timeout_s: 3}
-  counterfactual:
-    model: sonnet
+  counterfactual:                 # priced as each job's fallback_model
     orchestrator_model: sonnet
     tokenizer_factor: 1.0
     agent_turns: 6
@@ -196,9 +197,11 @@ The shipped file has more options and comments, including the complete `flag_pat
 
 | Tool | Parameters | Returns |
 |---|---|---|
-| `offload_status()` | none | `local_available`, and per node: `up`, `loaded_models`, `inflight`, `est_wait_s`, `cooldown_s`. Cheap; call when unsure |
-| `offload_edit(...)` | `task` (`docs` or `code`), `brief`, `paths`, `repo`, `context_paths?`, `mode?` (`write` default, or `patch`), `job_id?`, `max_wait_s?` | `status` (`done`, `busy`, `failed`), `job_id`, `route`, `node`, `model`, `summary`, `diffstat`, `flagged[]`, `patch_path`, `rounds`. `busy`/`failed` add `reason`; `busy` adds `best_est_wait_s`; `failed` adds `retryable` |
+| `offload_status()` | none | `local_available`, `gateway_reachable`, `inflight`, `slots`, `cooldown_s`, and per model group `tps` and `est_wait_s`. Cheap; call when unsure |
+| `offload_edit(...)` | `task` (`docs` or `code`), `brief`, `paths`, `repo`, `fallback_model`, `context_paths?`, `mode?` (`write` default, or `patch`), `job_id?`, `max_wait_s?` | `status` (`done`, `busy`, `failed`), `job_id`, `route`, `fallback_model`, `node`, `model`, `summary`, `diffstat`, `flagged[]`, `patch_path`, `rounds`. `busy`/`failed` add `reason`; `busy` adds `best_est_wait_s`; `failed` adds `retryable` |
 | `offload_report(job_id)` | `job_id` | The full telemetry record. Debug only |
+
+`fallback_model` is required: the cloud model you would run this job on yourself (and will, if this returns busy or failed), for example `haiku`, `sonnet` or `opus`. It is used for cost accounting only. Non-empty, at most 64 characters, `[A-Za-z0-9._:-]+`.
 
 `paths` are the repo-relative files the model may change (nonexistent ones may be created). `context_paths` are read-only source-of-truth files. `repo` is an absolute path on a branch other than `main`/`integration`, with no uncommitted changes in `paths`.
 
@@ -210,6 +213,7 @@ The shipped file has more options and comments, including the complete `flag_pat
   "status": "done",
   "job_id": "20261214-a1b2c3",
   "route": "local",
+  "fallback_model": "sonnet",
   "node": "dgx2",
   "model": "qwen3-coder-next",
   "summary": "Rewrote the install section and updated the config table to match the new flags.",
@@ -229,9 +233,9 @@ The `job_id` and flag reasons above are illustrative. Review a flagged hunk with
 
 ## Telemetry and savings
 
-Every job, including `busy` and `failed` ones, writes one JSON record to each configured sink (a JSONL file by default, optionally an HTTP POST). Records are not returned to the orchestrator beyond the `job_id`. A record carries the route, node and model, local tokens in and out per stage, rounds, seconds, tokens/sec, flag and file counts, a counterfactual, and an estimated cloud overhead. `local_cache` is always `null` because Ollama does not report KV-cache hits; local tokens cost nothing, so this does not affect savings.
+Every job, including `busy` and `failed` ones, writes one JSON record to each configured sink (a JSONL file by default, optionally an HTTP POST). Records are not returned to the orchestrator beyond the `job_id`. A record carries the route, `fallback_model`, the node that served the first draft call (plus `nodes` if calls landed on several), model, `litellm_call_ids`, local tokens in and out per stage (from the gateway's `usage` block; `null` if it is missing), rounds, seconds, tokens/sec, flag and file counts, a counterfactual, and an estimated cloud overhead. `node` comes from the `x-litellm-model-api-base` response header and is `null` if the gateway does not send it. `local_cache` is always `null` because the gateway does not report KV-cache hits; local tokens cost nothing, so this does not affect savings.
 
-The counterfactual estimates what a cloud subagent would have spent on the **first successful draft round** (the cloud would not repeat the local model's mistakes):
+The counterfactual estimates what a cloud subagent running the job's `fallback_model` would have spent on the **first successful draft round** (the cloud would not repeat the local model's mistakes):
 
 ```text
 in          = draft_in  * tokenizer_factor * agent_turns
@@ -242,7 +246,7 @@ cache_write = cache_write_tokens
 
 `cloud_overhead` estimates what the orchestrator spends calling the tool and reading the result (`len(args)/4` in, `len(result)/4` out). For real numbers, join on `job_id` with Claude Code OpenTelemetry data.
 
-Dollar figures use `config/prices.yaml` (USD per million tokens, per model and token type). **Prices ship as `null`.** Copy `config/prices.example.yaml`, fill it from the official pricing page, and until you do, every dollar field stays `null` while token fields still populate. On a subscription plan the real currency is usage limits; dollars are only a proxy.
+**The dollar fields are a convenience estimate.** The authoritative cost calculation is done by the orchestrator's nightly job, from these records plus LiteLLM spend logs, joined on `job_id`. Every gateway call carries `job_id`, `task`, `stage`, `round` and `fallback_model` in `x-litellm-spend-logs-metadata`. Estimates use `config/prices.yaml` (USD per million tokens, per model and token type, keyed by `fallback_model`). **Prices ship as `null`.** Copy `config/prices.example.yaml`, fill it from the official pricing page, and until you do, every dollar field stays `null` while token fields still populate. On a subscription plan the real currency is usage limits; dollars are only a proxy.
 
 ## Cluster setup
 
@@ -250,15 +254,19 @@ The reference setup is three identical Ollama nodes. Apply `deploy/ollama.env` (
 
 | Variable | Value | Why |
 |---|---|---|
-| `OLLAMA_HOST` | `0.0.0.0:11434` | LAN access; firewall to orchestrator machines and the gateway only |
+| `OLLAMA_HOST` | `0.0.0.0:11434` | LAN access; firewall to the gateway only |
 | `OLLAMA_MAX_LOADED_MODELS` | `3` | Keep the draft, fallback and critic models resident |
 | `OLLAMA_KEEP_ALIVE` | `-1` | Never unload |
 | `OLLAMA_NUM_PARALLEL` | `2` | Start low if memory bandwidth is the limit |
 | `OLLAMA_MAX_QUEUE` | `4` | Fail fast with 503 instead of queueing deeply |
 
-The router counts a node with no models loaded as having no capacity, so check `ollama ps` first. Model tags are config, not code.
+Model tags are config, not code.
 
-For people, run LiteLLM and Open WebUI on a machine off the GPU nodes. `deploy/litellm.config.yaml` lists every model on every node with `routing_strategy: least-busy`; start it with `LITELLM_MASTER_KEY=... litellm --config deploy/litellm.config.yaml`. Agents bypass the gateway and talk to Ollama directly for exact token counts and timings. offload-mcp cannot see human load, so it infers it from observed throughput and caps itself at `max_agent_slots` per node. Full spec and rollout phases: [docs/PLAN.md](docs/PLAN.md).
+### Gateway and per-user tracking
+
+Run LiteLLM and Open WebUI on a machine off the GPU nodes. `deploy/litellm.config.yaml` lists every model on every node with `routing_strategy: least-busy`, stores spend logs and keys in Postgres (`DATABASE_URL`), and maps the `X-OpenWebUI-User-Email` header to a LiteLLM customer. `deploy/open-webui.env` turns on `ENABLE_FORWARD_USER_INFO_HEADERS` so each person's chats show up as their own row on the LiteLLM Logs page. Create a dedicated virtual key for Open WebUI and one per offload-mcp host; never hand out the master key. Step by step, including the verification curl: [deploy/README.md](deploy/README.md).
+
+Agents use the same gateway. Each offload-mcp call sends `x-litellm-end-user-id` (`offload@<hostname>` by default), `x-litellm-spend-logs-metadata` and `x-litellm-tags: offload,<task>,<stage>`, so agent traffic is separable from human traffic. offload-mcp cannot see human load, so it infers it from observed throughput and caps itself at `max_agent_slots` per process. If the gateway is down, jobs return `busy` and the orchestrator falls back to cloud. Full spec and rollout phases: [docs/PLAN.md](docs/PLAN.md).
 
 ## Orchestrator integration
 
@@ -281,14 +289,14 @@ The step-by-step brief for the orchestrating agent (bring-up phases, measurement
 - **Path allowlist.** The model may only write files listed in `paths`. Absolute paths, `..` escapes, symlink escapes and anything under `.git` are rejected, and so is any file the model returns that is not listed. Files over `max_file_bytes` and binary files are refused.
 - **What gets executed.** Only an in-process `py_compile` on `.py`, `bash -n` on `.sh`, and `<cmd> --help` for commands you explicitly list in `allowlisted_commands` (empty by default). Model output is never run.
 - **Git.** offload-mcp never commits or pushes. It refuses to run on `main` or `integration`, and when the target paths have uncommitted changes. `mode="patch"` leaves the working tree untouched.
-- **Secrets and network.** No Anthropic API key is held; cloud fallback is done by the orchestrator. Firewall Ollama ports to the orchestrator machines and the gateway.
+- **Secrets and network.** No Anthropic API key is held; cloud fallback is done by the orchestrator. The LiteLLM virtual key is read from an environment variable named in the config, never stored in the config file or logged. Firewall Ollama ports to the gateway; give each offload-mcp host its own virtual key.
 - **Residual risk.** Plausible but wrong text can pass both local checks. That is why commands, config and hardware-sensitive content are always flagged for cloud review, and why you should review the flagged hunks rather than skim them. Repo files are treated as untrusted input to the model, but prompt injection is not fully solvable; the allowlist limits what it can touch.
 
 ## Limitations and status
 
 Early software (v0.1).
 
-- Tested against a mocked Ollama (`httpx.MockTransport`) only. Real `/api/chat` and `/api/ps` response shapes, the 503 when the queue is full, model-name formats and Qwen3 `<think>` stripping are not yet verified against live nodes.
+- Tested against a mocked LiteLLM (`httpx.MockTransport`) only. The real response `usage` block, the `x-litellm-*` response headers, the 429/503 behaviour under load, `user_header_mappings` and Qwen3 `<think>` stripping are not yet verified against a live gateway.
 - Prompts have not been tuned on real Qwen output. Check the first drafts carefully.
 - The `streamable-http` transport has not been exercised.
 - The `--help` flag check is off until you allow-list commands.
@@ -303,7 +311,7 @@ pip install -e '.[test]'
 pytest
 ```
 
-Tests fake the Ollama nodes, so no network or GPU is needed. Work on a `feature/<topic>` branch and merge into `integration`.
+Tests fake the LiteLLM gateway, so no network or GPU is needed. Work on a `feature/<topic>` branch and merge into `integration`.
 
 ## Branching and pull requests
 

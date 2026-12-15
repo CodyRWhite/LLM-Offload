@@ -2,77 +2,93 @@ import asyncio
 
 import pytest
 
-from fakes import FakeNode, make_transport
-from offload_mcp.backend import OllamaBackend
+from fakes import FakeGateway, make_transport
+from offload_mcp.backend import GatewayBackend
 from offload_mcp.config import Config
 from offload_mcp.router import NoCapacityError, Router
 
 MODELS = ["qwen3-coder-next", "qwen3-coder:30b"]
 
 
-def build(nodes: dict[str, FakeNode], slots=2, **router):
+def build(slots=2, gw=None, **router):
     cfg = Config.model_validate({
-        "nodes": {n: {"url": f"http://{n}:11434", "max_agent_slots": slots} for n in nodes},
-        "models": {"default_tps": {"qwen3-coder-next": 30, "qwen3-coder:30b": 30}},
-        "router": {"max_wait_s": 1000, "poll_interval_s": 0.01, **router},
+        "models": {"critic": ["qwen3:32b"]},
+        "router": {"max_agent_slots": slots, "max_wait_s": 1000, "poll_interval_s": 0.01,
+                   "default_tps": {"qwen3-coder-next": 30, "qwen3-coder:30b": 30, "qwen3:32b": 8}, **router},
     })
-    be = OllamaBackend(cfg.ollama, make_transport(nodes))
-    return cfg, Router(cfg, be)
+    gw = gw or FakeGateway()
+    return cfg, Router(cfg, GatewayBackend(cfg.gateway, make_transport(gw))), gw
 
 
-def fakes(**kw):
-    return {n: FakeNode(["qwen3-coder-next", "qwen3-coder:30b"]) for n in ("dgx1", "dgx2", "dgx3")}
-
-
-def test_picks_node_with_lower_est_wait():
-    nodes = fakes()
-    cfg, r = build(nodes)
+def test_slots_respected_and_released():
+    cfg, r, _ = build(slots=2)
 
     async def go():
-        r.tps[("dgx1", "qwen3-coder-next")] = 10.0   # humans loading dgx1
-        r.tps[("dgx2", "qwen3-coder-next")] = 60.0
-        r.tps[("dgx3", "qwen3-coder-next")] = 30.0
-        async with r.acquire("docs", MODELS) as s:
-            return s.node, s.model
-
-    assert asyncio.run(go()) == ("dgx2", "qwen3-coder-next")
-
-
-def test_inflight_raises_est_wait_and_slots_respected():
-    nodes = {"dgx1": FakeNode(["qwen3-coder-next"]), "dgx2": FakeNode(["qwen3-coder-next"])}
-    cfg, r = build(nodes, slots=1)
-
-    async def go():
-        async with r.acquire("docs", MODELS) as a:
-            async with r.acquire("docs", MODELS) as b:
-                assert {a.node, b.node} == {"dgx1", "dgx2"}
+        async with r.acquire("docs", MODELS):
+            async with r.acquire("docs", MODELS):
+                assert r.inflight == 2
                 with pytest.raises(NoCapacityError) as ei:
                     async with r.acquire("docs", MODELS):
                         pass
-                assert "max_agent_slots" in ei.value.reason
-        assert r.inflight == {"dgx1": 0, "dgx2": 0}
+                assert "slots" in ei.value.reason
+        assert r.inflight == 0
 
     asyncio.run(go())
 
 
-def test_busy_when_over_max_wait():
-    nodes = {"dgx1": FakeNode(["qwen3-coder-next"])}
-    cfg, r = build(nodes)
+def test_est_wait_scales_with_inflight_and_busy_over_max_wait():
+    cfg, r, _ = build()
 
     async def go():
+        async with r.acquire("docs", MODELS) as s:
+            assert s.est_wait_s == pytest.approx(100.0)        # (0+1) * 3000 / 30
+            assert r.est_wait("qwen3-coder-next", "docs") == pytest.approx(200.0)   # one in flight
         with pytest.raises(NoCapacityError) as ei:
             async with r.acquire("docs", MODELS, max_wait_s=5):
                 pass
         return ei.value
 
     e = asyncio.run(go())
-    assert e.best_est_wait_s == pytest.approx(100.0)   # 3000 tokens / 30 tps
-    assert "max_wait_s" in e.reason
+    assert e.best_est_wait_s == pytest.approx(100.0) and "max_wait_s" in e.reason
+
+
+def test_slow_first_model_is_skipped_when_second_is_fast_enough():
+    cfg, r, _ = build()
+    r.tps["qwen3-coder-next"] = 1.0       # 3000 s estimated
+    r.tps["qwen3-coder:30b"] = 100.0      # 30 s
+
+    async def go():
+        async with r.acquire("docs", MODELS, max_wait_s=60) as s:
+            return s.models
+
+    assert asyncio.run(go()) == ["qwen3-coder:30b"]
+
+
+def test_cooldown_returns_busy_immediately_even_with_queue_wait():
+    t = [0.0]
+    cfg, r, _ = build(cooldown_s=30, queue_wait_s=5.0)
+    r.clock = lambda: t[0]
+    r.cooldown()
+
+    async def go():
+        with pytest.raises(NoCapacityError) as ei:
+            async with r.acquire("docs", MODELS):
+                pass
+        return ei.value.reason
+
+    assert "cooling down" in asyncio.run(go())     # returned without sleeping through queue_wait_s
+    t[0] = 31
+    assert not r.in_cooldown()
+
+    async def ok():
+        async with r.acquire("docs", MODELS) as s:
+            return s.models
+
+    assert asyncio.run(ok()) == MODELS
 
 
 def test_queue_wait_polls_until_slot_frees():
-    nodes = {"dgx1": FakeNode(["qwen3-coder-next"])}
-    cfg, r = build(nodes, slots=1, queue_wait_s=2.0)
+    cfg, r, _ = build(slots=1, queue_wait_s=2.0)
 
     async def go():
         async def holder():
@@ -82,83 +98,56 @@ def test_queue_wait_polls_until_slot_frees():
         await asyncio.sleep(0.02)
         async with r.acquire("docs", MODELS) as s:
             await t
-            return s.node
+            return s.models
 
-    assert asyncio.run(go()) == "dgx1"
-
-
-def test_cooldown_after_503_and_down_node_skipped():
-    nodes = fakes()
-    nodes["dgx3"].down = True
-    cfg, r = build(nodes)
-
-    async def go():
-        r.cooldown("dgx1")
-        r.tps[("dgx2", "qwen3-coder-next")] = 1.0   # dgx2 slow, but only choice left
-        async with r.acquire("docs", MODELS, max_wait_s=1e6) as s:
-            return s.node
-
-    assert asyncio.run(go()) == "dgx2"
-    assert r.in_cooldown("dgx1")
-    st = asyncio.run(r.status())
-    assert st["nodes"]["dgx3"]["up"] is False and st["nodes"]["dgx1"]["cooldown_s"] > 0
+    assert asyncio.run(go()) == MODELS
 
 
-def test_cooldown_expires():
-    nodes = {"dgx1": FakeNode()}
-    t = [0.0]
-    cfg, r = build(nodes, cooldown_s=60)
-    r.clock = lambda: t[0]
-    r.cooldown("dgx1")
-    assert r.in_cooldown("dgx1")
-    t[0] = 61
-    assert not r.in_cooldown("dgx1")
-
-
-def test_model_not_loaded_is_filtered():
-    nodes = {"dgx1": FakeNode(["qwen3:32b"])}
-    cfg, r = build(nodes)
-
-    async def go():
-        with pytest.raises(NoCapacityError):
-            async with r.acquire("docs", MODELS):
-                pass
-        async with r.acquire("critic", ["qwen3:32b"]) as s:
-            return s.model
-
-    assert asyncio.run(go()) == "qwen3:32b"
-
-
-def test_ewma_and_tie_goes_to_earlier_model():
-    nodes = {"dgx1": FakeNode(["qwen3-coder-next", "qwen3-coder:30b"])}
-    cfg, r = build(nodes)
-    r.record_result("dgx1", "qwen3-coder-next", 100, 2_000_000_000)   # 50 tps first sample
-    assert r.get_tps("dgx1", "qwen3-coder-next") == 50
-    r.record_result("dgx1", "qwen3-coder-next", 100, 10_000_000_000)  # 10 tps -> 0.3*10+0.7*50
-    assert r.get_tps("dgx1", "qwen3-coder-next") == pytest.approx(38.0)
-    r.tps.clear()
-
-    async def go():
-        async with r.acquire("docs", MODELS) as s:   # equal tps -> earlier model
-            return s.model
-
-    assert asyncio.run(go()) == "qwen3-coder-next"
+def test_ewma_prefers_gateway_duration_over_wall_time():
+    cfg, r, _ = build()
+    assert r.get_tps("qwen3-coder-next") == 30                       # seeded default
+    r.record_result("qwen3-coder-next", 100, 2000.0, wall_s=50.0)    # header: 50 tps
+    assert r.get_tps("qwen3-coder-next") == 50
+    r.record_result("qwen3-coder-next", 100, 10000.0, wall_s=1.0)    # 10 tps -> 0.3*10 + 0.7*50
+    assert r.get_tps("qwen3-coder-next") == pytest.approx(38.0)
+    r.record_result("qwen3:32b", 80, None, wall_s=4.0)               # no header: wall time, 20 tps
+    assert r.get_tps("qwen3:32b") == pytest.approx(20.0)
+    r.record_result("qwen3:32b", None, 1000.0, wall_s=1.0)           # no usage: ignored
+    assert r.get_tps("qwen3:32b") == pytest.approx(20.0)
 
 
 def test_concurrent_acquires_respect_slots():
-    nodes = {"dgx1": FakeNode(["qwen3-coder-next"]), "dgx2": FakeNode(["qwen3-coder-next"])}
-    cfg, r = build(nodes, slots=1)
+    cfg, r, _ = build(slots=2)
 
     async def one():
         try:
-            async with r.acquire("docs", MODELS) as s:
+            async with r.acquire("docs", MODELS):
                 await asyncio.sleep(0.05)
-                return s.node
+                return 1
         except NoCapacityError:
-            return None
+            return 0
 
     async def go():
         return await asyncio.gather(*(one() for _ in range(6)))
 
-    res = asyncio.run(go())
-    assert sorted(x for x in res if x) == ["dgx1", "dgx2"]
+    assert sum(asyncio.run(go())) == 2
+
+
+def test_status_shape_and_availability():
+    cfg, r, gw = build(slots=3, cooldown_s=30)
+
+    async def go():
+        async with r.acquire("docs", MODELS):
+            return await r.status()
+
+    st = asyncio.run(go())
+    assert st["gateway_reachable"] is True and st["local_available"] is True
+    assert (st["inflight"], st["slots"], st["cooldown_s"]) == (1, 3, 0)
+    assert st["models"]["qwen3-coder-next"] == {"tps": 30.0, "est_wait_s": 200.0}
+    assert set(st["models"]) == {"qwen3-coder-next", "qwen3-coder:30b", "qwen3:32b"}
+    gw.alive = False
+    assert asyncio.run(r.status())["local_available"] is False
+    gw.alive = True
+    r.cooldown()
+    st = asyncio.run(r.status())
+    assert st["cooldown_s"] > 0 and st["local_available"] is False

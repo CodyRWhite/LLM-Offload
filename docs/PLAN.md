@@ -14,19 +14,22 @@ Goal: cut cloud (Claude) token spend by handing bounded, low-risk work (docs fir
   orchestrator machine   │ offload-mcp                    │
                          │  router → pipeline → validate  │
                          │  → critic → retry → telemetry  │
-                         └───┬──────────┬──────────┬─────┘
-                             │ Ollama native API (LAN)
-                     ┌───────▼──┐ ┌─────▼────┐ ┌───▼──────┐
-                     │ dgx1     │ │ dgx2     │ │ dgx3     │
-                     │ Ollama   │ │ Ollama   │ │ Ollama   │
-                     └───────▲──┘ └─────▲────┘ └───▲──────┘
-                             └──── LiteLLM (least-busy) ◄── Open WebUI (humans)
+                         └──────────────┬────────────────┘
+                                        │ OpenAI-compatible API (LAN)
+  Open WebUI (humans) ─────────►┌───────▼───────┐
+                                │ LiteLLM       │  least-busy, spend logs (Postgres)
+                                └──┬─────┬─────┬┘
+                             ┌─────▼──┐ ┌▼─────┐ ┌▼───────┐
+                             │ dgx1   │ │ dgx2 │ │ dgx3   │
+                             │ Ollama │ │Ollama│ │ Ollama │
+                             └────────┘ └──────┘ └────────┘
 ```
 
-- **Agents** reach the nodes directly through offload-mcp (native Ollama API gives exact token counts and timings).
-- **Humans** reach the nodes through Open WebUI → LiteLLM (`least-busy`).
-- offload-mcp can't see human load directly, so it infers it from observed throughput per node and caps itself at `max_agent_slots` per node to leave headroom for people.
-- The cloud fallback is done by the **orchestrator** (spawn a Haiku/Sonnet subagent with the same brief), so it runs on the Claude plan — offload-mcp never holds an Anthropic API key.
+- **Agents and humans share one front door.** offload-mcp → LiteLLM → nodes, alongside Open WebUI → LiteLLM → nodes. offload-mcp never talks to an Ollama node directly.
+- LiteLLM picks the node (`least-busy`) and returns which one served the call in `x-litellm-model-api-base`. Token counts come from the response `usage` block.
+- Every agent call carries `x-litellm-end-user-id`, `x-litellm-spend-logs-metadata` (job_id, task, stage, round, fallback_model) and `x-litellm-tags`, so offload work appears in LiteLLM's spend logs next to per-user Open WebUI traffic.
+- offload-mcp can't see node load directly, so it infers it from observed throughput per model and caps itself at `max_agent_slots` per process to leave headroom for people.
+- The cloud fallback is done by the **orchestrator** (spawn a Haiku/Sonnet subagent with the same brief), so it runs on the Claude plan. offload-mcp never holds an Anthropic API key, only a LiteLLM virtual key.
 
 ## 2. Nodes (all three identical)
 
@@ -34,7 +37,7 @@ Goal: cut cloud (Claude) token spend by handing bounded, low-risk work (docs fir
 
 | Var | Value | Why |
 |---|---|---|
-| `OLLAMA_HOST` | `0.0.0.0:11434` | LAN access (firewall to orchestrator + gateway only) |
+| `OLLAMA_HOST` | `0.0.0.0:11434` | LAN access (firewall to the gateway VM only) |
 | `OLLAMA_MAX_LOADED_MODELS` | `3` | keep all three models resident (128 GB unified) |
 | `OLLAMA_KEEP_ALIVE` | `-1` | never unload |
 | `OLLAMA_NUM_PARALLEL` | `2` | start low; bandwidth-bound box |
@@ -42,16 +45,17 @@ Goal: cut cloud (Claude) token spend by handing bounded, low-risk work (docs fir
 
 Models: `qwen3-coder-next` (MoE, fast — default for docs and code), `qwen3-coder:30b` (MoE, code fallback), `qwen3:32b` (dense, slow — critic only). Verify exact tags with `ollama list`; they are config, not code.
 
-LiteLLM and Open WebUI run on a small VM off the DGX boxes (avoid a single point of failure and CPU/RAM contention). `deploy/litellm.config.yaml` lists every model × node with `routing_strategy: least-busy`.
+LiteLLM and Open WebUI run on a small VM off the DGX boxes (avoids CPU/RAM contention with the models). `deploy/litellm.config.yaml` lists every model × node with `routing_strategy: least-busy`, backed by Postgres for spend logs, virtual keys and per-user tracking. See `deploy/README.md`.
 
 ## 3. MCP tools
 
 | Tool | Purpose | Returns (kept small — every byte is cloud tokens) |
 |---|---|---|
-| `offload_status()` | cheap capacity check | per node: up/down, loaded models, in-flight, est. wait s; overall `local_available` |
-| `offload_edit(task, brief, paths, repo, context_paths?, mode?, job_id?, max_wait_s?)` | run the pipeline | `status` (`done`\|`busy`\|`failed`), `job_id`, `summary`, `diffstat`, `flagged[]`, `patch_path`, `route` |
+| `offload_status()` | cheap capacity check | `gateway_reachable`, `inflight`/`slots`, `cooldown_s`, per model group `tps` and `est_wait_s`; overall `local_available` |
+| `offload_edit(task, brief, paths, repo, fallback_model, context_paths?, mode?, job_id?, max_wait_s?)` | run the pipeline | `status` (`done`\|`busy`\|`failed`), `job_id`, `summary`, `diffstat`, `flagged[]`, `patch_path`, `route`, `fallback_model` |
 | `offload_report(job_id)` | debug only | the full telemetry record |
 
+- `fallback_model` (required): the cloud model you would run this job on yourself (and will, if this returns busy or failed). Used for cost accounting. Validated: non-empty, at most 64 characters, `[A-Za-z0-9._:-]+`; anything else fails the job before any call. Recorded in telemetry, sent in the spend-logs metadata and echoed in the result.
 - `task`: `docs` or `code`. Selects model preference list, validators and flag rules.
 - `paths`: files the model may change (repo-relative). Anything outside is rejected. New files allowed only if listed.
 - `context_paths`: read-only files given to the model as source of truth.
@@ -60,15 +64,18 @@ LiteLLM and Open WebUI run on a small VM off the DGX boxes (avoid a single point
 
 ## 4. Router
 
-1. Candidate (node, model) pairs = nodes up × task's model preference list, filtered to models loaded on that node (`/api/ps`, cached 10 s).
-2. Skip nodes in 503/connection-error cooldown (default 60 s) and nodes at `max_agent_slots`.
-3. `est_wait_s = (inflight_on_node + 1) × expected_tokens[task] / tps[node, model]`.
-   `tps` = EWMA of `eval_count / eval_duration` from that node+model's recent responses (seeded from config defaults). Human load on a node shows up as lower `tps`.
-4. Pick the lowest `est_wait_s`; ties go to the earlier model in the preference list.
-5. If best `est_wait_s ≤ max_wait_s` → run locally. Else, if `queue_wait_s > 0`, poll for a free slot up to `queue_wait_s`, then re-evaluate. Still over → return `busy` with `reason` and `best_est_wait_s`.
-6. A node that dies mid-job: retry once on the next best pair, else `failed` (`retryable: true`).
+LiteLLM chooses the node, so the router only does admission control:
 
-## 5. Pipeline (all on the LAN)
+1. **Cooldown.** If the gateway recently answered 429/503 (or was unreachable), new jobs return `busy` immediately until `cooldown_s` (default 30 s) has passed. No queueing during a cooldown.
+2. **Slots.** A global limit `router.max_agent_slots` (default 4) of concurrent gateway calls per offload-mcp process. Full → wait up to `queue_wait_s` (default 0), then `busy`.
+3. **Estimate.** `est_wait_s = (inflight + 1) × expected_tokens[task] / tps[model]`. `tps` per model group is an EWMA of `completion_tokens / duration`, using `x-litellm-response-duration-ms` and falling back to wall time (seeded from `router.default_tps`). Human load shows up as lower `tps`.
+4. **Admit.** Model groups whose estimate is within `max_wait_s` stay in the preference list. None left → `busy` with `reason` and `best_est_wait_s`.
+5. **Model choice.** Try the first admissible group (config lists LiteLLM model group names, e.g. `qwen3-coder-next`). On 429/503 for that group, try the next. If every group is exhausted, start the cooldown and return `busy`.
+6. **Errors.** Connection errors and timeouts mean the gateway is down: `busy` if the job has made no call yet, otherwise `failed` with `retryable: true` (cloud fallback); either way, cooldown. Any other 4xx is `failed`, `retryable: false`, with the response body truncated in `reason`. There are no cross-node retries; LiteLLM handles those.
+
+`offload_status()` adds a cheap `GET {gateway.url}/health/liveliness` (2 s timeout) to the slot, cooldown and per-model numbers.
+
+## 5. Pipeline (all on the LAN, through the gateway)
 
 1. **Draft** — prompt = system rules + brief + context files + target files. Model returns every changed file in full between `<<<FILE path>>>` / `<<<END>>>` markers. Full files (not diffs) because small models produce broken diffs; local tokens are free. offload-mcp computes the diff itself.
 2. **Validate** — deterministic code, no LLM:
@@ -87,10 +94,14 @@ One JSON record per job, sent to every configured sink (JSONL file by default, o
 
 ```json
 {
-  "schema": 1, "job_id": "...", "ts": "...", "task": "docs",
-  "route": "local|busy|failed", "node": "dgx2", "model": "qwen3-coder-next",
+  "schema": 2, "job_id": "...", "ts": "...", "task": "docs",
+  "route": "local|busy|failed", "fallback_model": "sonnet",
+  "node": "dgx2", "nodes": ["dgx2"], "model": "qwen3-coder-next",
+  "litellm_call_ids": ["..."],
   "local": {"in": 0, "out": 0, "calls": 0, "rounds": 0, "secs": 0.0,
             "tps": 0.0, "by_stage": {"draft": {"in":0,"out":0}, "critic": {"in":0,"out":0}}},
+  "call_log": [{"stage": "draft", "round": 1, "model": "...", "node": "dgx2", "model_id": "...",
+                "duration_ms": 0, "call_id": "...", "in": 0, "out": 0}],
   "local_cache": {"read": null, "write": null},
   "counterfactual": {"model": "sonnet", "in": 0, "out": 0,
                      "cache_read": 0, "cache_write": 0, "est_cost_usd": null},
@@ -101,20 +112,24 @@ One JSON record per job, sent to every configured sink (JSONL file by default, o
 }
 ```
 
-- `local_cache` is always `null`: Ollama doesn't report KV-cache hits. Local tokens cost nothing, so it doesn't affect savings.
-- **Counterfactual** (what a cloud subagent would have spent) — first successful draft round only (cloud wouldn't repeat the local model's mistakes):
+- **Cost authority.** The dollar fields are a convenience estimate only. The authoritative cost calculation is done by the **orchestrator's nightly job**, from these records plus LiteLLM spend logs, joined on `job_id` (spend-logs metadata) or `litellm_call_ids`. Token fields are exact when the gateway returns `usage`.
+- `node` is the node that served the first draft call (from `x-litellm-model-api-base`); `nodes` lists every node seen if calls landed on several. Both are null when the header is missing. `call_log` keeps per-call node, model id, duration and call id.
+- Token counts come from the response `usage` block. If it is missing, the call's tokens are `null`, a warning is logged and the job still completes; totals and the counterfactual become `null` rather than guessing.
+- `local_cache` is always `null`: the gateway doesn't report KV-cache hits. Local tokens cost nothing, so it doesn't affect savings.
+- **Counterfactual** (what a cloud subagent would have spent), priced as the job's `fallback_model`, first successful draft round only (cloud wouldn't repeat the local model's mistakes):
   - `in = draft_in × tokenizer_factor × agent_turns`
   - `out = draft_out × tokenizer_factor`
   - `cache_read = cached_prefix_tokens × agent_turns` (subagent system prompt + tool defs, assumed warm)
   - `cache_write = cache_write_tokens` per job
 - **cloud_overhead** — orchestrator's cost to call the tool and read the result, estimated as `len(args)/4` in and `len(result)/4` out. For real numbers, join on `job_id` with Claude Code OpenTelemetry (`CLAUDE_CODE_ENABLE_TELEMETRY=1`, token usage by type: input/output/cacheRead/cacheCreation).
-- **Costs** use `config/prices.yaml` (USD per million tokens per model and token type). Prices ship empty — fill from the official pricing page; any missing price makes the dollar fields `null`, token fields still populate. On a Pro/Max plan the real currency is usage limits; dollars are a proxy.
+- **Prices** in `config/prices.yaml` (USD per million tokens per model and token type, keyed by `fallback_model`). Prices ship empty — fill from the official pricing page; any missing price makes the dollar fields `null`, token fields still populate. On a Pro/Max plan the real currency is usage limits; dollars are a proxy.
+- Local models show $0 in LiteLLM unless you give them a price. Set `input_cost_per_token`/`output_cost_per_token` equal to a cloud model's only if you want the dashboard to show "cloud cost avoided".
 - Busy and failed jobs are recorded too (`route`), so fallback rate is measurable.
 
 ## 7. Orchestrator integration (summary — full brief in HANDOFF.md)
 
 - Main session on Sonnet; Opus only for hard design/debug.
-- At a docs (or simple code) phase: write a self-contained brief → call `offload_edit` with **paths, never contents**.
+- At a docs (or simple code) phase: write a self-contained brief → call `offload_edit` with **paths, never contents**, and `fallback_model` set to the cloud model you would otherwise use.
 - `done` → review flagged hunks → commit. `busy`/`failed` → spawn Haiku/Sonnet subagent with the same brief.
 - Batch docs per feature merge, not per change. Keep CLAUDE.md and the brief template stable (prompt caching).
 
@@ -123,11 +138,11 @@ One JSON record per job, sent to every configured sink (JSONL file by default, o
 | Phase | Do | Exit when |
 |---|---|---|
 | 0 Nodes | Apply `ollama.env` on dgx1–3, pull models, `ollama ps` shows all three resident | all nodes answer `/api/ps` |
-| 1 Gateway | LiteLLM + Open WebUI on VM, point Open WebUI at LiteLLM | chat works through gateway; least-busy spreads load |
-| 2 MCP, one node | `offload.yaml` with dgx1 only, register in Claude Code, run on a scratch repo | 5 docs jobs `done`, flags sensible |
-| 3 Three nodes | add dgx2/3, tune `max_agent_slots`, `NUM_PARALLEL` | parallel jobs spread; busy fallback observed once |
-| 4 Orchestrator | roll in per HANDOFF.md | docs phases route through offload |
-| 5 Measure | 2 weeks of telemetry | savings and fallback/redo rate known; decide on code tasks |
+| 1 Gateway | Postgres + LiteLLM + Open WebUI on the VM per `deploy/README.md`; virtual keys; Open WebUI on its own key | chat works through gateway; least-busy spreads load; Logs page shows per-user rows |
+| 2 MCP via gateway | `offload.yaml` pointing at LiteLLM with this host's virtual key, register in Claude Code, scratch repo | verification curl shows `usage` and `x-litellm-model-api-base`; 5 docs jobs `done`, flags sensible |
+| 3 Load | tune `max_agent_slots`, `NUM_PARALLEL`; run parallel jobs | jobs spread across nodes; busy fallback observed once; offload rows tagged in spend logs |
+| 4 Orchestrator | roll in per HANDOFF.md, passing `fallback_model` | docs phases route through offload |
+| 5 Measure | 2 weeks of telemetry; nightly job joins records with spend logs | savings and fallback/redo rate known; decide on code tasks |
 
 Track the **redo rate** (jobs `done` locally that the orchestrator then had to redo in the cloud). If it's high for a task type, that task type isn't saving money — turn it off in config.
 
@@ -136,8 +151,9 @@ Track the **redo rate** (jobs `done` locally that the orchestrator then had to r
 | Risk | Mitigation |
 |---|---|
 | Plausible-but-wrong docs pass both local passes | deterministic checks + always-flag rules; cloud reads every flagged hunk |
-| Human chat slowed by agents | `max_agent_slots` cap; lower if people notice |
-| Gateway VM down | agents unaffected (direct to nodes); only Open WebUI down |
-| Node down mid-job | one cross-node retry, then `failed retryable` → cloud fallback |
+| Human chat slowed by agents | `max_agent_slots` cap; lower if people notice; LiteLLM `least-busy` spreads both |
+| Gateway VM down | it is now on the agent path too: offload-mcp returns `busy` (cooldown, no retries pile up) and the orchestrator falls back to a cloud subagent; Open WebUI is down as well |
+| Node down mid-job | LiteLLM routes around it; if the gateway itself errors, `failed retryable` → cloud fallback |
+| Missing `usage` or headers from the gateway | tokens/node recorded as `null` with a warning; jobs still complete; cost job skips null rows |
 | Prompt injection via repo files | model output only touches `paths` inside `repo`; nothing executed except allow-listed `--help`, `py_compile`, `bash -n` |
-| Endpoint exposure | Ollama ports firewalled to orchestrator machines + gateway VM; no internet exposure |
+| Endpoint exposure | Ollama ports firewalled to the gateway VM only; the gateway reachable from orchestrator machines and Open WebUI, authenticated by per-host virtual keys; no internet exposure |
