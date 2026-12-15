@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "offload-mcp"
+version = "0.1.0"
+description = "MCP server that offloads bounded docs/code edits to local Ollama nodes with capacity-aware routing and savings telemetry"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "mcp>=1.10",
+    "httpx>=0.27",
+    "pyyaml>=6",
+    "pydantic>=2",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
+[project.scripts]
+offload-mcp = "offload_mcp.server:main"
+
+[tool.setuptools]
+packages = ["offload_mcp"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
