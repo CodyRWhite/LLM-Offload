@@ -31,41 +31,49 @@ class Hunk:
         return "\n".join(self.lines)
 
 
-_HDR = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+def _rng(start: int, stop: int) -> str:
+    """difflib/git style range: 'start,len', start alone when len == 1."""
+    length = stop - start
+    begin = start + 1
+    if length == 1:
+        return str(begin)
+    if not length:
+        begin -= 1
+    return f"{begin},{length}"
 
 
 def build_hunks(old: str | None, new: str, context: int = 3) -> list[Hunk]:
+    """Unified-diff hunks. SequenceMatcher with autojunk disabled (the default heuristic
+    degrades diffs of files with many repeated lines)."""
     a = (old or "").splitlines(keepends=True)
     b = new.splitlines(keepends=True)
+    sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
     hunks: list[Hunk] = []
-    cur: Hunk | None = None
-    o = n = 0
-    for raw in difflib.unified_diff(a, b, n=context, lineterm=""):
-        if raw.startswith(("--- ", "+++ ")) and cur is None:
-            continue
-        if raw.startswith("@@"):
-            m = _HDR.match(raw)
-            assert m
-            os_, ol, ns, nl = int(m.group(1)), m.group(2), int(m.group(3)), m.group(4)
-            cur = Hunk(raw.rstrip("\n"), os_, 1 if ol is None else int(ol), ns, 1 if nl is None else int(nl))
-            hunks.append(cur)
-            o, n = os_, ns
-            continue
-        assert cur is not None
-        prefix, body = raw[0], raw[1:]
-        eol = body.endswith("\n")
-        body = body[:-1] if eol else body
-        cur.lines.append(prefix + body)
-        if not eol:
-            cur.lines.append(NO_EOL)
-        if prefix == " ":
-            o, n = o + 1, n + 1
-        elif prefix == "-":
-            cur.minus.append((o, body))
-            o += 1
-        elif prefix == "+":
-            cur.plus.append((n, body))
-            n += 1
+    for group in sm.get_grouped_opcodes(context):
+        i1, i2, j1, j2 = group[0][1], group[-1][2], group[0][3], group[-1][4]
+        h = Hunk(f"@@ -{_rng(i1, i2)} +{_rng(j1, j2)} @@",
+                 i1 + 1 if i2 > i1 else i1, i2 - i1, j1 + 1 if j2 > j1 else j1, j2 - j1)
+
+        def emit(prefix: str, line: str) -> None:
+            eol = line.endswith("\n")
+            h.lines.append(prefix + (line[:-1] if eol else line))
+            if not eol:
+                h.lines.append(NO_EOL)
+
+        for tag, x1, x2, y1, y2 in group:
+            if tag == "equal":
+                for line in a[x1:x2]:
+                    emit(" ", line)
+                continue
+            if tag in ("replace", "delete"):
+                for k in range(x1, x2):
+                    h.minus.append((k + 1, a[k].rstrip("\n")))
+                    emit("-", a[k])
+            if tag in ("replace", "insert"):
+                for k in range(y1, y2):
+                    h.plus.append((k + 1, b[k].rstrip("\n")))
+                    emit("+", b[k])
+        hunks.append(h)
     return hunks
 
 
