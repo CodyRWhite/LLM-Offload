@@ -1,0 +1,31 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.codyrwhite/llm-offload",
+  "title": "LLM Offload",
+  "description": "Offload docs and simple code edits to your own Ollama nodes, with capacity-aware routing and savings telemetry.",
+  "repository": {
+    "url": "https://github.com/CodyRWhite/llm-offload",
+    "source": "github"
+  },
+  "version": "0.1.0",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "registryBaseUrl": "https://pypi.org",
+      "identifier": "llm-offload-mcp",
+      "version": "0.1.0",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "OFFLOAD_CONFIG",
+          "description": "Path to offload.yaml (nodes, models, router, pipeline, telemetry)",
+          "isRequired": true,
+          "format": "filepath"
+        }
+      ]
+    }
+  ]
+}
