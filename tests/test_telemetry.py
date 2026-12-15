@@ -3,23 +3,22 @@ import json
 
 import pytest
 
-from fakes import FakeNode
 from offload_mcp.backend import httpx
 from offload_mcp.config import Config, CounterfactualCfg
 from offload_mcp.telemetry import CallStat, Telemetry, build_record
 
-CF = CounterfactualCfg(model="sonnet", orchestrator_model="sonnet", tokenizer_factor=1.1,
+CF = CounterfactualCfg(orchestrator_model="sonnet", tokenizer_factor=1.1,
                        agent_turns=5, cached_prefix_tokens=1000, cache_write_tokens=2000)
 CALLS = [
-    CallStat("draft", "dgx1", "m", 1000, 400, 4_000_000_000, 5_000_000_000, round=1),
-    CallStat("draft", "dgx1", "m", 1200, 500, 5_000_000_000, 6_000_000_000, round=2),
-    CallStat("critic", "dgx2", "c", 800, 100, 1_000_000_000, 2_000_000_000),
+    CallStat("draft", "m", 1000, 400, node="dgx1", model_id="id1", duration_ms=4000, call_id="c1", wall_s=5.0, round=1),
+    CallStat("draft", "m", 1200, 500, node="dgx1", model_id="id1", duration_ms=5000, call_id="c2", wall_s=6.0, round=2),
+    CallStat("critic", "c", 800, 100, node="dgx2", model_id="id2", duration_ms=1000, call_id="c3", wall_s=2.0),
 ]
 
 
-def rec(prices):
-    return build_record(job_id="j", task="docs", route="local", node="dgx1", model="m", calls=CALLS,
-                        rounds=2, successful_draft=CALLS[1], cf=CF, prices=prices, flags=3, files=1,
+def rec(prices, calls=CALLS, draft=1, fallback="sonnet"):
+    return build_record(job_id="j", task="docs", route="local", fallback_model=fallback, model="m", calls=calls,
+                        rounds=2, successful_draft=calls[draft], cf=CF, prices=prices, flags=3, files=1,
                         args_chars=400, result_chars=800)
 
 
@@ -36,7 +35,8 @@ def test_null_prices_give_null_dollars_but_tokens():
     assert r["est_savings_tokens"] == 6600 + 550 + 5000 + 2000 - 300
     assert r["local"]["in"] == 3000 and r["local"]["out"] == 1000 and r["local"]["calls"] == 3
     assert r["local"]["by_stage"] == {"draft": {"in": 2200, "out": 900}, "critic": {"in": 800, "out": 100}}
-    assert r["local"]["secs"] == 13.0 and r["local"]["tps"] == 100.0
+    assert r["local"]["secs"] == 10.0 and r["local"]["tps"] == 100.0   # gateway durations preferred over wall time
+    assert r["counterfactual"]["model"] == "sonnet" and r["fallback_model"] == "sonnet"
     assert r["local_cache"] == {"read": None, "write": None}
 
 
@@ -56,14 +56,39 @@ def test_prices_arithmetic():
 
 def test_schema_keys_exact():
     r = rec({})
-    assert list(r) == ["schema", "job_id", "ts", "task", "route", "node", "model", "local", "local_cache",
-                       "counterfactual", "cloud_overhead", "est_savings_usd", "est_savings_tokens",
-                       "flags", "files"]
-    assert r["schema"] == 1
+    assert list(r) == ["schema", "job_id", "ts", "task", "route", "fallback_model", "node", "nodes", "model",
+                       "litellm_call_ids", "local", "call_log", "local_cache", "counterfactual",
+                       "cloud_overhead", "est_savings_usd", "est_savings_tokens", "flags", "files"]
+    assert r["schema"] == 2
+
+
+def test_nodes_call_ids_and_first_draft_node():
+    r = rec({})
+    assert r["node"] == "dgx1" and r["nodes"] == ["dgx1", "dgx2"]
+    assert r["litellm_call_ids"] == ["c1", "c2", "c3"]
+    assert [c["call_id"] for c in r["call_log"]] == ["c1", "c2", "c3"]
+    assert r["call_log"][2]["model_id"] == "id2" and r["call_log"][2]["stage"] == "critic"
+
+
+def test_counterfactual_priced_by_fallback_model():
+    prices = {"sonnet": {"input": 3.0, "output": 15.0, "cache_read": 0.3, "cache_write": 3.75},
+              "haiku": {"input": 1.0, "output": 5.0, "cache_read": 0.1, "cache_write": 1.25}}
+    assert rec(prices, fallback="haiku")["counterfactual"]["est_cost_usd"] == pytest.approx(
+        (6600 * 1.0 + 550 * 5.0 + 5000 * 0.1 + 2000 * 1.25) / 1e6, abs=1e-6)
+    assert rec(prices, fallback="unpriced")["counterfactual"]["est_cost_usd"] is None
+
+
+def test_missing_usage_and_headers_give_nulls():
+    calls = [CallStat("draft", "m", None, None, wall_s=3.0)]
+    r = rec({}, calls=calls, draft=0)
+    assert r["node"] is None and r["nodes"] == [] and r["litellm_call_ids"] == []
+    assert r["local"]["in"] is None and r["local"]["out"] is None and r["local"]["secs"] == 3.0
+    assert r["counterfactual"]["in"] is None and r["counterfactual"]["out"] is None
+    assert r["est_savings_tokens"] is None and r["est_savings_usd"] is None
 
 
 def test_busy_record_has_zero_counterfactual():
-    r = build_record(job_id="j", task="docs", route="busy", node=None, model=None, calls=[], rounds=0,
+    r = build_record(job_id="j", task="docs", route="busy", fallback_model="sonnet", model=None, calls=[], rounds=0,
                      successful_draft=None, cf=CF, prices={}, flags=0, files=0, args_chars=40, result_chars=40)
     assert r["counterfactual"]["in"] == 0 and r["counterfactual"]["cache_read"] == 0
     assert r["est_savings_tokens"] == -20
