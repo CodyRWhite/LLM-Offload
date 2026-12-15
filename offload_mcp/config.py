@@ -28,13 +28,9 @@ DEFAULT_FLAG_PATTERNS = [
 ]
 
 
-class NodeCfg(BaseModel):
-    url: str
-    max_agent_slots: int = 1
-
-
 class ModelsCfg(BaseModel):
-    # Preference lists, best first. Tags are config, not code (verify with `ollama list`).
+    # Preference lists, best first. Entries are LiteLLM model group names (the `model_name`
+    # values in the gateway's model_list), not Ollama tags.
     draft: dict[str, list[str]] = Field(
         default_factory=lambda: {
             "docs": ["qwen3-coder-next", "qwen3-coder:30b"],
@@ -42,31 +38,34 @@ class ModelsCfg(BaseModel):
         }
     )
     critic: list[str] = Field(default_factory=lambda: ["qwen3:32b"])
-    # Seed tokens/sec per model, used until real responses refine the EWMA.
-    default_tps: dict[str, float] = Field(default_factory=dict)
-    default_tps_fallback: float = 20.0
 
 
-class OllamaCfg(BaseModel):
-    num_ctx: int = 32768
-    temperature: float = 0.2
-    extra_options: dict[str, Any] = Field(default_factory=dict)
-    request_timeout_s: float = 900.0
+class GatewayCfg(BaseModel):
+    """The LiteLLM proxy: the only thing offload-mcp talks to."""
+
+    url: str = "http://litellm:4000"
+    api_key_env: str = "LITELLM_API_KEY"   # NAME of the env var holding the virtual key; never the key
+    end_user_id: str | None = None         # default: "offload@<hostname>"
+    timeout_s: float = 900.0
     connect_timeout_s: float = 5.0
+    temperature: float = 0.2
+    extra_body: dict[str, Any] = Field(default_factory=dict)   # merged into the request JSON (max_tokens, ...)
 
 
 class RouterCfg(BaseModel):
+    max_agent_slots: int = 4           # concurrent gateway calls per offload-mcp process
     max_wait_s: float = 120.0          # default for offload_edit(max_wait_s=...)
-    queue_wait_s: float = 0.0          # poll for a free slot this long before returning busy
+    queue_wait_s: float = 0.0          # >0: poll for a free slot this long before returning busy
     poll_interval_s: float = 2.0
-    cooldown_s: float = 60.0           # after 503 / connection error
-    ps_cache_s: float = 10.0           # /api/ps cache
+    cooldown_s: float = 30.0           # after a 429/503/connection error, new jobs return busy at once
     ewma_alpha: float = 0.3
-    max_node_retries: int = 1          # cross-node retries per LLM call
     # Expected output tokens per call type, used for est_wait_s.
     expected_tokens: dict[str, float] = Field(
         default_factory=lambda: {"docs": 3000.0, "code": 3000.0, "critic": 800.0}
     )
+    # Seed tokens/sec per model group until real responses refine the EWMA.
+    default_tps: dict[str, float] = Field(default_factory=dict)
+    default_tps_fallback: float = 20.0
 
 
 class PipelineCfg(BaseModel):
@@ -91,7 +90,6 @@ class SinkCfg(BaseModel):
 
 
 class CounterfactualCfg(BaseModel):
-    model: str = "sonnet"              # cloud model a subagent would have used
     orchestrator_model: str = "sonnet" # model that pays the call/result overhead
     tokenizer_factor: float = 1.0      # Qwen tokens -> Claude tokens
     agent_turns: int = 6               # turns a cloud subagent would take (input re-read each turn)
@@ -108,9 +106,8 @@ class TelemetryCfg(BaseModel):
 
 
 class Config(BaseModel):
-    nodes: dict[str, NodeCfg] = Field(default_factory=dict)
+    gateway: GatewayCfg = Field(default_factory=GatewayCfg)
     models: ModelsCfg = Field(default_factory=ModelsCfg)
-    ollama: OllamaCfg = Field(default_factory=OllamaCfg)
     router: RouterCfg = Field(default_factory=RouterCfg)
     pipeline: PipelineCfg = Field(default_factory=PipelineCfg)
     telemetry: TelemetryCfg = Field(default_factory=TelemetryCfg)

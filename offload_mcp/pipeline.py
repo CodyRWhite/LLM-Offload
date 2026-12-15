@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import secrets
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -11,12 +12,13 @@ from pathlib import Path
 from typing import Any
 
 from . import gitops
-from .backend import BackendError, BusyError, ChatResult, NodeDownError, OllamaBackend
+from .backend import (BackendError, BusyError, CallMeta, ChatResult, GatewayBackend, GatewayDownError,
+                      JobFailedError)
 from .config import Config
 from .flags import compute_flags, file_patch
 from .parse import parse_draft, parse_issues
 from .prompts import build_critic_messages, build_draft_messages, issues_to_errors
-from .router import NoCapacityError, Router, Slot
+from .router import NoCapacityError, Router
 from .telemetry import CallStat, Telemetry, build_record
 from .validate import norm_path, validate
 
@@ -32,14 +34,34 @@ class _Stop(Exception):
 
 @dataclass
 class _Job:
+    job_id: str
+    task: str
+    fallback_model: str | None
     calls: list[CallStat] = field(default_factory=list)
     rounds: int = 0
-    node: str | None = None
     model: str | None = None
     successful_draft: CallStat | None = None
     flags: int = 0
     files: int = 0
-    node_failures: int = 0
+
+    @property
+    def node(self) -> str | None:
+        """Node that served the first draft call (from the gateway's response header)."""
+        return next((c.node for c in self.calls if c.stage == "draft"), None)
+
+
+_FALLBACK_RE = re.compile(r"[A-Za-z0-9._:-]+")
+
+
+def validate_fallback_model(value: object) -> str | None:
+    """None if valid, else the reason."""
+    if not isinstance(value, str) or not value:
+        return "fallback_model is required (the cloud model you would otherwise use, e.g. 'sonnet')"
+    if len(value) > 64:
+        return "fallback_model is longer than 64 characters"
+    if not _FALLBACK_RE.fullmatch(value):
+        return "fallback_model may only contain letters, digits and . _ : -"
+    return None
 
 
 def default_job_id(task: str) -> str:
@@ -47,19 +69,24 @@ def default_job_id(task: str) -> str:
 
 
 class Pipeline:
-    def __init__(self, cfg: Config, backend: OllamaBackend, router: Router, telemetry: Telemetry) -> None:
+    def __init__(self, cfg: Config, backend: GatewayBackend, router: Router, telemetry: Telemetry) -> None:
         self.cfg, self.backend, self.router, self.telemetry = cfg, backend, router, telemetry
 
     # ------------------------------------------------------------------ public
     async def run(self, *, task: str, brief: str, paths: list[str], repo: str,
                   context_paths: list[str] | None = None, mode: str = "write",
-                  job_id: str | None = None, max_wait_s: float | None = None) -> dict[str, Any]:
+                  fallback_model: str, job_id: str | None = None,
+                  max_wait_s: float | None = None) -> dict[str, Any]:
         job_id = job_id or default_job_id(task if task in ("docs", "code") else "job")
         args_chars = len(json.dumps({"task": task, "brief": brief, "paths": paths, "repo": repo,
                                      "context_paths": context_paths, "mode": mode, "job_id": job_id,
-                                     "max_wait_s": max_wait_s}))
-        job = _Job()
+                                     "fallback_model": fallback_model, "max_wait_s": max_wait_s}))
+        fb_ok = validate_fallback_model(fallback_model) is None
+        job = _Job(job_id, task, fallback_model if fb_ok else None)
         try:
+            why = validate_fallback_model(fallback_model)
+            if why:
+                raise _Stop("failed", why, False)
             result = await self._execute(job, job_id, task, brief, paths, repo, context_paths or [],
                                          mode, max_wait_s)
         except _Stop as s:
@@ -71,7 +98,7 @@ class Pipeline:
             result = self._stopped(job, job_id, _Stop("failed", f"internal error: {type(e).__name__}: {e}", False))
         route = result["route"]
         record = build_record(
-            job_id=job_id, task=task, route=route, node=result.get("node"), model=result.get("model"),
+            job_id=job_id, task=task, route=route, fallback_model=job.fallback_model, model=result.get("model"),
             calls=job.calls, rounds=job.rounds, successful_draft=job.successful_draft,
             cf=self.cfg.telemetry.counterfactual, prices=self.telemetry.prices, flags=job.flags,
             files=job.files, args_chars=args_chars, result_chars=len(json.dumps(result)))
@@ -81,7 +108,8 @@ class Pipeline:
     # ------------------------------------------------------------------ results
     def _stopped(self, job: _Job, job_id: str, s: _Stop) -> dict[str, Any]:
         res: dict[str, Any] = {
-            "status": s.status, "job_id": job_id, "route": s.status, "node": None, "model": None,
+            "status": s.status, "job_id": job_id, "route": s.status, "fallback_model": job.fallback_model,
+            "node": None, "model": None,
             "summary": "", "diffstat": None, "flagged": [], "patch_path": None,
             "rounds": job.rounds, "reason": s.reason[:400],
         }
@@ -91,35 +119,44 @@ class Pipeline:
             res["best_est_wait_s"] = round(s.best_est_wait_s, 1)
         return res
 
-    # ------------------------------------------------------------------ LLM call with cross-node retry
+    # ------------------------------------------------------------------ one gateway call
+    def _unavailable(self, job: _Job, reason: str, best: float | None = None) -> _Stop:
+        """busy if nothing has run yet for this job, else the job already spent local work: failed."""
+        if not job.calls:
+            return _Stop("busy", reason, best_est_wait_s=best)
+        return _Stop("failed", f"local capacity lost: {reason}", True)
+
     async def _llm(self, job: _Job, stage: str, kind: str, models: list[str],
-                   messages: list[dict[str, str]], max_wait_s: float | None) -> tuple[Slot, ChatResult]:
-        exclude: list[str] = []
-        failures = 0
-        while True:
-            err: Exception
-            try:
-                async with self.router.acquire(kind, models, max_wait_s, None, exclude) as slot:
+                   messages: list[dict[str, str]], max_wait_s: float | None) -> tuple[str, ChatResult]:
+        """One chat call through the gateway. Tries each admissible model group in order; a 429/503
+        moves to the next, and when all are exhausted the router cools down and the job is busy."""
+        meta = CallMeta(job.job_id, job.task, stage, job.rounds, job.fallback_model)
+        try:
+            async with self.router.acquire(kind, models, max_wait_s) as slot:
+                for model in slot.models:
                     try:
-                        res = await self.backend.chat(slot.url, slot.model, messages)
-                    except (NodeDownError, BusyError) as e:
-                        self.router.cooldown(slot.node)
-                        err = e
+                        res = await self.backend.chat(model, messages, meta)
+                    except BusyError as e:
+                        log.warning("%s call: %s", stage, e)
+                        continue
+                    except GatewayDownError as e:
+                        self.router.cooldown()
+                        raise self._unavailable(job, f"gateway unreachable: {e}"[:300]) from None
+                    except JobFailedError as e:
+                        raise _Stop("failed", e.reason, False) from None
                     except BackendError as e:
-                        err = e
-                    else:
-                        self.router.record_result(slot.node, slot.model, res.eval_count, res.eval_duration)
-                        return slot, res
-                    exclude.append(slot.node)
-            except NoCapacityError as nc:
-                if job.node_failures == 0 and not job.calls:
-                    raise _Stop("busy", nc.reason, best_est_wait_s=nc.best_est_wait_s) from None
-                raise _Stop("failed", f"local capacity lost: {nc.reason}", True) from None
-            failures += 1
-            job.node_failures += 1
-            log.warning("%s call failed on %s (%s)", stage, exclude[-1], err)
-            if failures > self.cfg.router.max_node_retries:
-                raise _Stop("failed", f"node error on {exclude[-1]}: {err}", True)
+                        raise _Stop("failed", f"gateway error: {e}", True) from None
+                    self.router.record_result(model, res.completion_tokens, res.duration_ms, res.wall_s)
+                    return model, res
+                self.router.cooldown()
+                raise self._unavailable(job, "gateway busy (429/503) for " + ", ".join(slot.models))
+        except NoCapacityError as nc:
+            raise self._unavailable(job, nc.reason, nc.best_est_wait_s) from None
+
+    @staticmethod
+    def _stat(stage: str, model: str, res: ChatResult, rnd: int) -> CallStat:
+        return CallStat(stage, model, res.prompt_tokens, res.completion_tokens, res.node, res.model_id,
+                        res.duration_ms, res.call_id, res.wall_s, rnd)
 
     # ------------------------------------------------------------------ main flow
     async def _execute(self, job: _Job, job_id: str, task: str, brief: str, paths: list[str], repo: str,
@@ -159,9 +196,8 @@ class Pipeline:
             job.rounds = rnd
             msgs = build_draft_messages(task=task, brief=brief, allowed_paths=allowed, context=context,
                                         targets=originals, errors=errors)
-            slot, res = await self._llm(job, "draft", task, draft_models, msgs, max_wait_s)
-            stat = CallStat("draft", slot.node, slot.model, res.prompt_eval_count, res.eval_count,
-                            res.eval_duration, res.total_duration, rnd)
+            model, res = await self._llm(job, "draft", task, draft_models, msgs, max_wait_s)
+            stat = self._stat("draft", model, res, rnd)
             job.calls.append(stat)
             draft = parse_draft(res.text)
             errs = list(draft.errors)
@@ -193,7 +229,7 @@ class Pipeline:
                         errors = issues_to_errors(high)
                         continue
             job.successful_draft = stat
-            job.node, job.model = slot.node, slot.model
+            job.model = model
             return await self._finish(job, root, job_id, mode, allowed, draft.summary, changes,
                                       warnings, issues, extra)
         raise _Stop("failed", f"no valid draft after {pc.max_rounds} rounds: " + "; ".join((errors or [])[:3]), False)
@@ -207,11 +243,10 @@ class Pipeline:
         diffs = {p: file_patch(p, o, n) for p, (o, n) in changes.items()}
         msgs = build_critic_messages(brief=brief, context=context, diffs=diffs)
         try:
-            slot, res = await self._llm(job, "critic", "critic", models, msgs, max_wait_s)
+            model, res = await self._llm(job, "critic", "critic", models, msgs, max_wait_s)
         except _Stop as s:
             return f"critic skipped: {s.reason}"[:300]
-        job.calls.append(CallStat("critic", slot.node, slot.model, res.prompt_eval_count, res.eval_count,
-                                  res.eval_duration, res.total_duration, job.rounds))
+        job.calls.append(self._stat("critic", model, res, job.rounds))
         issues = parse_issues(res.text)
         if issues is None:
             return "critic output was not valid JSON; hunk not machine-reviewed"
@@ -235,7 +270,8 @@ class Pipeline:
             diffstat = "no changes"
         summary = (summary or f"Updated {len(changes)} file(s)").strip()[:pc.max_summary_chars]
         result: dict[str, Any] = {
-            "status": "done", "job_id": job_id, "route": "local", "node": job.node, "model": job.model,
+            "status": "done", "job_id": job_id, "route": "local", "fallback_model": job.fallback_model,
+            "node": job.node, "model": job.model,
             "summary": summary, "diffstat": diffstat, "flagged": flags[:pc.max_flagged],
             "patch_path": patch_path, "rounds": job.rounds,
         }
