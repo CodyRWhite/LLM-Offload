@@ -1,0 +1,20 @@
+# USD per million tokens (MTok), per model and token type.
+# All values ship as null: fill from https://www.anthropic.com/pricing — verify.
+# Any null price makes the corresponding dollar fields null in telemetry
+# (token counts are still recorded).
+# Copy to config/prices.yaml (git-ignored) and edit.
+haiku:
+  input: null
+  output: null
+  cache_read: null
+  cache_write: null
+sonnet:
+  input: null
+  output: null
+  cache_read: null
+  cache_write: null
+opus:
+  input: null
+  output: null
+  cache_read: null
+  cache_write: null

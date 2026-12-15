@@ -1,0 +1,78 @@
+# offload-mcp configuration. Copy to config/offload.yaml (git-ignored), or point
+# OFFLOAD_CONFIG / --config at any file. Relative paths (prices_path, jsonl sink
+# paths) are resolved against this file's directory.
+
+
+nodes:                                  # Ollama native API endpoints
+  dgx1: {url: "http://dgx1:11434", max_agent_slots: 1}   # slots reserved for agents; the rest is headroom for humans
+  dgx2: {url: "http://dgx2:11434", max_agent_slots: 1}
+  dgx3: {url: "http://dgx3:11434", max_agent_slots: 1}
+
+models:
+  draft:                                # preference lists per task, best first (verify tags with `ollama list`)
+    docs: ["qwen3-coder-next", "qwen3-coder:30b"]
+    code: ["qwen3-coder-next", "qwen3-coder:30b"]
+  critic: ["qwen3:32b"]                 # dense, slow: critic only
+  default_tps:                          # seed tokens/sec per model until the EWMA learns real values
+    "qwen3-coder-next": 40
+    "qwen3-coder:30b": 35
+    "qwen3:32b": 8
+  default_tps_fallback: 20
+
+ollama:
+  num_ctx: 32768                        # options.num_ctx sent with every /api/chat
+  temperature: 0.2
+  extra_options: {}                     # any other Ollama options (top_p, num_predict, ...)
+  request_timeout_s: 900
+  connect_timeout_s: 5
+
+router:
+  max_wait_s: 120                       # default max estimated wait before returning busy
+  queue_wait_s: 0                       # >0: poll for a free slot this long before returning busy
+  poll_interval_s: 2
+  cooldown_s: 60                        # node skipped this long after a 503 / connection error
+  ps_cache_s: 10                        # /api/ps cache lifetime
+  ewma_alpha: 0.3                       # weight of the newest tokens/sec sample
+  max_node_retries: 1                   # cross-node retries per call when a node dies mid-job
+  expected_tokens:                      # expected output tokens per call type (for est_wait_s)
+    docs: 3000
+    code: 3000
+    critic: 800
+
+pipeline:
+  max_rounds: 3                         # draft rounds (hard errors / high-severity critic issues retry)
+  max_file_bytes: 204800                # refuse larger files (and binary files)
+  critic_enabled: true
+  shrink_threshold: 0.6                 # docs: hard error if a file shrinks by more than 60 %
+  protected_branches: [main, integration]
+  max_flagged: 30                       # cap on flagged[] in the tool result
+  max_summary_chars: 300
+  help_timeout_s: 5
+  allowlisted_commands: []              # only these get `<cmd> --help` run to check CLI flags, e.g. [ollama, git]
+  flag_patterns:                        # regexes (case-insensitive) always flagged for cloud review
+    - '\bfans?\b'
+    - '\bpwm\b'
+    - '\brpm\b'
+    - '\bcurves?\b'
+    - '\bvoltage\b'
+    - '\bfirmware\b'
+    - '\bflash(ed|ing)?\b'
+    - '\beeprom\b'
+    - '\bpersist(ent|ence)?\b'
+    - '\brollback\b'
+    - '\brm\s'
+    - '\bdd\s'
+    - '\bsudo\b'
+
+telemetry:
+  prices_path: prices.yaml              # relative to this file; see prices.example.yaml
+  sinks:
+    - {type: jsonl, path: ".offload/telemetry.jsonl"}      # relative to this file's directory
+    # - {type: http, url: "http://metrics.example/offload", timeout_s: 3}
+  counterfactual:                       # what a cloud subagent would have spent on the successful draft
+    model: sonnet                       # key into prices.yaml
+    orchestrator_model: sonnet          # priced for the call/result overhead
+    tokenizer_factor: 1.0               # Qwen tokens -> Claude tokens
+    agent_turns: 6                      # input is re-sent each turn
+    cached_prefix_tokens: 8000          # subagent system prompt + tool defs, assumed warm (cache_read x turns)
+    cache_write_tokens: 8000            # cache write per job

@@ -1,0 +1,154 @@
+"""Configuration models (pydantic) and YAML loading."""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Any
+
+import yaml
+from pydantic import BaseModel, Field
+
+ENV_CONFIG = "OFFLOAD_CONFIG"
+DEFAULT_CONFIG_PATH = "config/offload.yaml"
+
+DEFAULT_FLAG_PATTERNS = [
+    r"\bfans?\b",
+    r"\bpwm\b",
+    r"\brpm\b",
+    r"\bcurves?\b",
+    r"\bvoltage\b",
+    r"\bfirmware\b",
+    r"\bflash(ed|ing)?\b",
+    r"\beeprom\b",
+    r"\bpersist(ent|ence)?\b",
+    r"\brollback\b",
+    r"\brm\s",
+    r"\bdd\s",
+    r"\bsudo\b",
+]
+
+
+class NodeCfg(BaseModel):
+    url: str
+    max_agent_slots: int = 1
+
+
+class ModelsCfg(BaseModel):
+    # Preference lists, best first. Tags are config, not code (verify with `ollama list`).
+    draft: dict[str, list[str]] = Field(
+        default_factory=lambda: {
+            "docs": ["qwen3-coder-next", "qwen3-coder:30b"],
+            "code": ["qwen3-coder-next", "qwen3-coder:30b"],
+        }
+    )
+    critic: list[str] = Field(default_factory=lambda: ["qwen3:32b"])
+    # Seed tokens/sec per model, used until real responses refine the EWMA.
+    default_tps: dict[str, float] = Field(default_factory=dict)
+    default_tps_fallback: float = 20.0
+
+
+class OllamaCfg(BaseModel):
+    num_ctx: int = 32768
+    temperature: float = 0.2
+    extra_options: dict[str, Any] = Field(default_factory=dict)
+    request_timeout_s: float = 900.0
+    connect_timeout_s: float = 5.0
+
+
+class RouterCfg(BaseModel):
+    max_wait_s: float = 120.0          # default for offload_edit(max_wait_s=...)
+    queue_wait_s: float = 0.0          # poll for a free slot this long before returning busy
+    poll_interval_s: float = 2.0
+    cooldown_s: float = 60.0           # after 503 / connection error
+    ps_cache_s: float = 10.0           # /api/ps cache
+    ewma_alpha: float = 0.3
+    max_node_retries: int = 1          # cross-node retries per LLM call
+    # Expected output tokens per call type, used for est_wait_s.
+    expected_tokens: dict[str, float] = Field(
+        default_factory=lambda: {"docs": 3000.0, "code": 3000.0, "critic": 800.0}
+    )
+
+
+class PipelineCfg(BaseModel):
+    max_rounds: int = 3
+    max_file_bytes: int = 200 * 1024
+    critic_enabled: bool = True
+    shrink_threshold: float = 0.6      # docs: hard error if a file shrinks by more than this fraction
+    protected_branches: list[str] = Field(default_factory=lambda: ["main", "integration"])
+    flag_patterns: list[str] = Field(default_factory=lambda: list(DEFAULT_FLAG_PATTERNS))
+    max_flagged: int = 30
+    max_summary_chars: int = 300
+    # Commands whose `--help` may be executed (5 s timeout) to check CLI flags in docs.
+    allowlisted_commands: list[str] = Field(default_factory=list)
+    help_timeout_s: float = 5.0
+
+
+class SinkCfg(BaseModel):
+    type: str                          # "jsonl" | "http"
+    path: str | None = None            # jsonl
+    url: str | None = None             # http
+    timeout_s: float = 3.0
+
+
+class CounterfactualCfg(BaseModel):
+    model: str = "sonnet"              # cloud model a subagent would have used
+    orchestrator_model: str = "sonnet" # model that pays the call/result overhead
+    tokenizer_factor: float = 1.0      # Qwen tokens -> Claude tokens
+    agent_turns: int = 6               # turns a cloud subagent would take (input re-read each turn)
+    cached_prefix_tokens: int = 8000   # subagent system prompt + tool defs, assumed warm
+    cache_write_tokens: int = 8000     # cache write per job
+
+
+class TelemetryCfg(BaseModel):
+    sinks: list[SinkCfg] = Field(
+        default_factory=lambda: [SinkCfg(type="jsonl", path=".offload/telemetry.jsonl")]
+    )
+    prices_path: str = "prices.yaml"   # relative to the config file
+    counterfactual: CounterfactualCfg = Field(default_factory=CounterfactualCfg)
+
+
+class Config(BaseModel):
+    nodes: dict[str, NodeCfg] = Field(default_factory=dict)
+    models: ModelsCfg = Field(default_factory=ModelsCfg)
+    ollama: OllamaCfg = Field(default_factory=OllamaCfg)
+    router: RouterCfg = Field(default_factory=RouterCfg)
+    pipeline: PipelineCfg = Field(default_factory=PipelineCfg)
+    telemetry: TelemetryCfg = Field(default_factory=TelemetryCfg)
+    # Filled by load_config: directory of the config file (for relative paths).
+    base_dir: Path = Field(default_factory=Path.cwd, exclude=True)
+
+    def resolve_path(self, p: str) -> Path:
+        path = Path(p).expanduser()
+        return path if path.is_absolute() else (self.base_dir / path)
+
+
+def resolve_config_path(explicit: str | None = None) -> Path:
+    candidate = explicit or os.environ.get(ENV_CONFIG) or DEFAULT_CONFIG_PATH
+    return Path(candidate).expanduser()
+
+
+def load_config(path: str | os.PathLike[str] | None = None) -> Config:
+    p = resolve_config_path(str(path) if path else None)
+    if not p.is_file():
+        raise FileNotFoundError(
+            f"offload config not found: {p} (set --config or ${ENV_CONFIG})"
+        )
+    data = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+    cfg = Config.model_validate(data)
+    cfg.base_dir = p.resolve().parent
+    return cfg
+
+
+def load_prices(cfg: Config) -> dict[str, dict[str, float | None]]:
+    """model -> {input, output, cache_read, cache_write}; missing file -> {}."""
+    p = cfg.resolve_path(cfg.telemetry.prices_path)
+    if not p.is_file():
+        return {}
+    data = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+    out: dict[str, dict[str, float | None]] = {}
+    for model, row in data.items():
+        if isinstance(row, dict):
+            out[str(model)] = {
+                k: (float(v) if isinstance(v, (int, float)) else None) for k, v in row.items()
+            }
+    return out
