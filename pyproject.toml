@@ -1,13 +1,29 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "offload-mcp"
+name = "llm-offload-mcp"
 version = "0.1.0"
 description = "MCP server that offloads bounded docs/code edits to local Ollama nodes with capacity-aware routing and savings telemetry"
 readme = "README.md"
 requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Cody White", email = "56890437+CodyRWhite@users.noreply.github.com" }]
+keywords = ["mcp", "model-context-protocol", "ollama", "llm", "claude", "qwen", "offload", "cost-optimization"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Documentation",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
 dependencies = [
     "mcp>=1.10",
     "httpx>=0.27",
@@ -17,6 +33,12 @@ dependencies = [
 
 [project.optional-dependencies]
 test = ["pytest>=7"]
+
+[project.urls]
+Homepage = "https://github.com/CodyRWhite/llm-offload"
+Issues = "https://github.com/CodyRWhite/llm-offload/issues"
+Changelog = "https://github.com/CodyRWhite/llm-offload/releases"
+Funding = "https://github.com/sponsors/CodyRWhite"
 
 [project.scripts]
 offload-mcp = "offload_mcp.server:main"
