@@ -105,3 +105,35 @@ def test_bad_job_id(repo):
     root = gitops.resolve_repo(str(repo))
     with pytest.raises(gitops.GitOpsError):
         gitops.write_patch(root, "../evil", "x")
+
+
+# ---- protected branch patterns ----
+
+
+
+@pytest.mark.parametrize("branch,protected,refused", [
+    ("release/1.2", ["release/*"], True),
+    ("release/1.2/hotfix", ["release/*"], True),
+    ("releases", ["release/*"], False),
+    ("feature/x", ["release/*", "main"], False),
+    ("main", ["main"], True),
+    ("hotfix-1", ["hotfix-?"], True),
+    ("feature/main", ["main"], False),
+])
+def test_protected_branches_accept_patterns(tmp_path, branch, protected, refused):
+    r = tmp_path / "r"
+    r.mkdir()
+    run = lambda *a: subprocess.run(["git", "-C", str(r), *a], check=True, capture_output=True)  # noqa: E731
+    run("init", "-q", "-b", "main")
+    run("config", "user.email", "t@t")
+    run("config", "user.name", "t")
+    (r / "a.md").write_text("x\n")
+    run("add", "-A")
+    run("commit", "-qm", "i")
+    if branch != "main":
+        run("checkout", "-q", "-b", branch)
+    if refused:
+        with pytest.raises(gitops.GitOpsError, match="protected branch"):
+            gitops.check_preconditions(r, ["a.md"], protected)
+    else:
+        assert gitops.check_preconditions(r, ["a.md"], protected) == branch

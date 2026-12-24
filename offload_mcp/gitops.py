@@ -187,7 +187,7 @@ def check_preconditions(root: Path, paths: list[str], protected: list[str]) -> s
     branch = current_branch(root)
     if branch == "HEAD":
         raise GitOpsError("detached HEAD: check out a feature branch first")
-    if branch in protected:
+    if any(fnmatch.fnmatchcase(branch, pat) for pat in protected):
         raise GitOpsError(f"refusing to run on protected branch '{branch}'")
     for rel in paths:
         safe_path(root, rel)
