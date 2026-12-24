@@ -104,7 +104,7 @@ def test_each_group_learns_its_own_speed_and_wait_uses_its_own_queue():
     cfg = Config.model_validate({"groups": GROUPS, "router": {"max_agent_slots": 8}})
     r = Router(cfg, GatewayBackend(cfg.gateway, make_transport(FakeGateway())))
     assert r.get_tps("small") == 25 and r.get_tps("large") == 60            # seeds from the group
-    r.record_result("small", 100, 10000.0, 10.0)                            # measured 10 tps
+    r.record_result("small", 1000, 100000.0, 100.0)                            # measured 10 tps
     assert r.get_tps("small") == pytest.approx(10.0) and r.get_tps("large") == 60    # measured replaces the seed
     r.inflight = 3                                                          # busy elsewhere
     assert r.est_wait("large", "docs") == pytest.approx(3000 / 60)          # not scaled by other groups' load

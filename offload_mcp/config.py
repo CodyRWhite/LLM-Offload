@@ -89,7 +89,14 @@ class RouterCfg(BaseModel):
     poll_interval_s: float = 2.0
     cooldown_s: float = 30.0           # after a 429/503/connection error, new jobs return busy at once
     ewma_alpha: float = 0.3
-    # Expected output tokens per call type, used for est_wait_s.
+    # A reply shorter than this says little about speed (most of its time is prompt reading or model
+    # loading), so it does not change the learned tokens/sec.
+    min_sample_tokens: int = 200
+    # A learned speed that keeps a group out is forgotten this long after it was measured, so the
+    # group gets another chance.
+    relearn_after_s: float = 300.0
+    # Expected output tokens per call type, used for est_wait_s. For the critic this is the most it
+    # is expected to write; the estimate uses what its replies really were when they are shorter.
     expected_tokens: dict[str, float] = Field(
         default_factory=lambda: {"docs": 3000.0, "code": 3000.0, "critic": 800.0}
     )

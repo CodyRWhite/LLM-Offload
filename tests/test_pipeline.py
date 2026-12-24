@@ -405,3 +405,25 @@ def test_normal_and_disabled_critic_are_not_alarming(repo, tmp_path):
     cfg, p2 = build(tmp_path, node2, pipeline={"critic_enabled": False})
     res2 = go(p2, repo, job_id="nocritic")
     assert res2["critic"] == "off" and "critic_skipped" not in res2
+
+
+# ---- realistic durations with the shipped router defaults ----
+def test_short_replies_with_default_limits_never_lock_out_the_draft_groups_or_the_critic(repo, tmp_path):
+    """120 tokens in 8 s (mostly prompt reading) and a critic that says "[]" after 4 s: the normal case."""
+    node = FakeGateway()
+
+    def draft(_payload):
+        node.completion_tokens, node.duration_ms = 120, 8000
+        return GOOD.replace("a new sentence", f"edit {len(node.chat_calls)}")
+
+    def critic(_payload):
+        node.completion_tokens, node.duration_ms = 2, 4000
+        return "[]"
+
+    node.responses = [draft, critic] * 4
+    cfg, p = build(tmp_path, node, router={"max_wait_s": 120})
+    for i in range(4):
+        res = go(p, repo, job_id=f"j{i}")
+        assert res["status"] == "done" and res["critic"] == "ran", res
+        git(repo, "commit", "-qam", "x")
+    assert asyncio.run(p.router.status())["local_available"] is True

@@ -199,7 +199,7 @@ class Pipeline:
                     ct = res.completion_tokens
                     if ct is None:     # no usage block: estimate from the text, only to learn the speed
                         ct = max(1, int(len(res.text) / self.cfg.router.chars_per_token))
-                    self.router.record_result(model, ct, res.duration_ms, res.wall_s)
+                    self.router.record_result(model, ct, res.duration_ms, res.wall_s, kind)
                     return model, res
                 if busy:
                     self.router.cooldown(retry_after)
