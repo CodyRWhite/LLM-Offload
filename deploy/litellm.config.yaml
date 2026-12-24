@@ -17,8 +17,13 @@
 # plain names, with no Claude model names as aliases (see README, "Effort routing").
 #
 # Replace the hosts and the Ollama tags with yours (verify tags with `ollama list` on each server).
-# Set each server's context size so that prompt plus a full copy of the file fit; check that the server
-# rejects a prompt that is too long and does not silently cut it.
+# Set each server's context size so that prompt plus a full copy of the file fit, and the same number as
+# `context_tokens` in offload.yaml. Ollama does NOT reject a prompt that is too long: it cuts it silently
+# and answers with HTTP 200 (measured on Ollama 0.40.25). offload-mcp checks size before each call and the
+# usage block after it (README, "Prompts that are too long"). LiteLLM's `enable_pre_call_checks: true`
+# in router_settings can refuse too-long prompts too, but only for a deployment whose
+# `model_info: {max_input_tokens: ...}` is set, and it counts with LiteLLM's default tokenizer and leaves out
+# the answer: an extra, not a replacement.
 #
 # Cost: local models are deliberately left unpriced ($0). Savings are calculated by the
 # orchestrator's nightly job at each job's fallback_model rates; don't set per-token costs here.
