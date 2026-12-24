@@ -41,6 +41,7 @@ class _Job:
     job_id: str
     task: str
     fallback_model: str | None
+    effort: str | None = None     # router.effort label that picked the draft groups; None: normal list
     calls: list[CallStat] = field(default_factory=list)
     rounds: int = 0
     model: str | None = None
@@ -129,7 +130,7 @@ class Pipeline:
             calls=job.calls, rounds=job.rounds, successful_draft=job.successful_draft,
             cf=self.cfg.telemetry.counterfactual, prices=self.telemetry.prices, flags=job.flags,
             files=job.files, args_chars=args_chars, result_chars=len(json.dumps(result)),
-            critic=result.get("critic"), budget=job.budget)
+            critic=result.get("critic"), budget=job.budget, effort=job.effort)
         with anyio.CancelScope(shield=True):    # a cancelled request would cancel this too; the sinks have time limits
             await self.telemetry.emit(record)
 
@@ -155,17 +156,19 @@ class Pipeline:
         return _Stop("failed", f"local capacity lost: {reason}", True)
 
     def _fit(self, models: list[str], messages: list[dict[str, str]], out_tokens: float,
-             file_bytes: int) -> list[str]:
+             file_bytes: int, job: _Job | None = None, draft: bool = False) -> list[str]:
         """Narrow `models` to the groups whose context window and file limit can take this call."""
         rc = self.cfg.router
         chars = sum(len(m["content"]) for m in messages)
         need = chars / rc.chars_per_token + out_tokens + rc.context_reserve_tokens
-        fits = self.router.fit(models, need, file_bytes)
+        eff = job.effort if job is not None and draft else None
+        fits = self.router.fit(models, need, file_bytes, keep_order=bool(eff))
         if not fits:
             ctx = [g.context_tokens for m in models if (g := self.cfg.group(m)) and g.context_tokens]
             raise _Stop("failed", f"too large for every configured model group: needs about {need:.0f} tokens"
                         f" of context and files up to {file_bytes} bytes"
-                        + (f" (largest group context: {max(ctx)} tokens)" if ctx else ""), False)
+                        + (f" (largest group context: {max(ctx)} tokens)" if ctx else "")
+                        + (f"; effort '{eff}' allows only {', '.join(models)}" if eff else ""), False)
         return fits
 
     async def _llm(self, job: _Job, stage: str, kind: str, models: list[str],
@@ -180,8 +183,9 @@ class Pipeline:
         failure stops at once (all groups share the gateway), and so does a 4xx (the request itself
         is wrong). `bound`: a lease names the only group this job may use, so its 429 says nothing
         about the others and starts no cooldown."""
-        meta = CallMeta(job.job_id, job.task, stage, job.rounds, job.fallback_model)
-        models = self._fit(models, messages, out_tokens, file_bytes)
+        meta = CallMeta(job.job_id, job.task, stage, job.rounds, job.fallback_model,
+                        job.effort if stage == "draft" else None)
+        models = self._fit(models, messages, out_tokens, file_bytes, job, stage == "draft")
         try:
             async with self.router.acquire(kind, models, max_wait_s, out_tokens=out_tokens) as slot:
                 busy: list[str] = []
@@ -280,6 +284,13 @@ class Pipeline:
         draft_models = self.cfg.models.draft.get(task) or []
         if not draft_models:
             raise _Stop("failed", f"no draft models configured for task '{task}'", False)
+        # Effort routing: the label of fallback_model may replace the task's list (order and choice).
+        job.effort = self.cfg.effort_label(job.fallback_model)
+        if job.effort:
+            draft_models = list(self.cfg.router.effort[job.effort])
+            if not draft_models:     # not a capacity problem: no cooldown, no call, no lease
+                raise _Stop("busy", f"not offloaded for effort '{job.effort}' (router.effort.{job.effort} is empty): "
+                            "do this job yourself", None)
         # largest file any candidate group accepts; each call is then narrowed to the groups that fit
         read_cap = max(self.cfg.group_max_file_bytes(m) for m in draft_models)
 
@@ -315,7 +326,7 @@ class Pipeline:
                          + self.cfg.router.context_reserve_tokens)
         # Ask only for groups that can take the job: the service may reserve a slot on any of them.
         first = build_draft_messages(task=task, brief=brief, allowed_paths=allowed, context=context, targets=originals)
-        draft_models = self._fit(draft_models, first, target_tokens * 1.15, file_bytes)
+        draft_models = self._fit(draft_models, first, target_tokens * 1.15, file_bytes, job, True)
         groups = self.router.ready(task, draft_models, max_wait_s, target_tokens * 1.15) or draft_models
         try:
             async with self.leases.hold(job_id=job_id, task=task, groups=groups, est_tokens=est_tokens,

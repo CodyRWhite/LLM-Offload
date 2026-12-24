@@ -73,7 +73,8 @@ def create_server(config: Optional[Config] = None, config_path: Optional[str] = 
         keys, secrets folders and the like) and git-ignored files are refused in both lists, and links
         in `paths`: do not pass them. Write paths plainly, with '/', no surrounding spaces.
         fallback_model: the cloud model you would run this job on yourself (and will, if this returns
-        busy or failed). Used for cost accounting.
+        busy or failed). Cost baseline; with effort routing it also picks the local tier, so choose it
+        by the effort the job needs (haiku: mechanical, sonnet: needs judgement, opus: hard).
         mode=write (default) writes the edits to the working tree, uncommitted. mode=patch writes
         .offload/patches/<job_id>.patch (relative to repo) and leaves the tree untouched. Nothing is
         ever committed or pushed.

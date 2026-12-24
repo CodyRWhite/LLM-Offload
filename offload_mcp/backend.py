@@ -69,6 +69,7 @@ class CallMeta:
     stage: str                 # "draft" | "critic"
     round: int
     fallback_model: str | None
+    effort: str | None = None  # router.effort label that picked the groups, if any
 
 
 @dataclass
@@ -141,6 +142,8 @@ class GatewayBackend:
     def _headers(self, meta: CallMeta) -> dict[str, str]:
         metadata = {"job_id": meta.job_id, "task": meta.task, "stage": meta.stage,
                     "round": meta.round, "fallback_model": meta.fallback_model}
+        if meta.effort:
+            metadata["effort"] = meta.effort
         return {
             "Authorization": f"Bearer {self._api_key()}",
             "x-litellm-end-user-id": self.cfg.end_user_id or default_end_user_id(),
