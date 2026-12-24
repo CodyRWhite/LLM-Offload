@@ -27,8 +27,8 @@ class GitOpsError(Exception):
 def _git(root: Path, *args: str, check: bool = True, literal: bool = True,
          stdin: str = "") -> subprocess.CompletedProcess[str]:
     # Decode as UTF-8 whatever the locale (a Windows code page would garble or reject file names),
-    # and ask git not to octal-escape non-ASCII names. File names are literal, not patterns: 'a[1].md'
-    # as a pattern would match 'a1.md' and miss the file's own changes.
+    # and ask git not to octal-escape non-ASCII names. File names are literal, not patterns: '*.md'
+    # would match other files, and git reads ':!a.md' as "everything but a.md".
     r = subprocess.run(["git", *(["--literal-pathspecs"] if literal else []), "-C", str(root),
                         "-c", "core.quotepath=false", *args],
                        capture_output=True, text=True, encoding="utf-8", errors="replace", input=stdin, timeout=30)

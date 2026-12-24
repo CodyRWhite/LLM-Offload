@@ -50,15 +50,16 @@ def test_accepted_spellings_name_exactly_one_file(repo, tmp_path, case):
     assert "MARK" in gw.chat_calls[0]["messages"][1]["content"] and f.read_text().endswith("One more.\n")
 
 
-def test_changes_in_a_file_with_glob_characters_are_noticed(repo, tmp_path):
-    f = repo / "docs" / "a[1].md"
+@pytest.mark.parametrize("name", [":(top)n.md", ":!n.md", "docs/a[1].md"])
+def test_changes_in_a_file_whose_name_looks_like_a_pattern_are_noticed(repo, tmp_path, name):
+    f = repo / name
     f.write_text(ORIG)
     git(repo, "add", "-A")
     git(repo, "commit", "-qm", "x")
     f.write_text(ORIG + "uncommitted work\n")
     gw = FakeGateway()
     cfg, p = build(tmp_path, gw)
-    res = go(p, repo, paths=["docs/a[1].md"])
+    res = go(p, repo, paths=[name])
     assert res["status"] == "failed" and "uncommitted" in res["reason"] and gw.chat_calls == []
 
 
