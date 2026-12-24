@@ -22,13 +22,14 @@ class GitOpsError(Exception):
         self.reason = reason
 
 
-def _git(root: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+def _git(root: Path, *args: str, check: bool = True, literal: bool = True,
+         stdin: str = "") -> subprocess.CompletedProcess[str]:
     # Decode as UTF-8 whatever the locale (a Windows code page would garble or reject file names),
     # and ask git not to octal-escape non-ASCII names. File names are literal, not patterns: 'a[1].md'
     # as a pattern would match 'a1.md' and miss the file's own changes.
-    r = subprocess.run(["git", "--literal-pathspecs", "-C", str(root), "-c", "core.quotepath=false", *args],
-                       capture_output=True,
-                       text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL, timeout=30)
+    r = subprocess.run(["git", *(["--literal-pathspecs"] if literal else []), "-C", str(root),
+                        "-c", "core.quotepath=false", *args],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace", input=stdin, timeout=30)
     if check and r.returncode != 0:
         raise GitOpsError(f"git {' '.join(args[:2])} failed: {r.stderr.strip()[:200]}")
     return r
@@ -65,9 +66,10 @@ def _in_git_dir(rel: str) -> bool:
     return any(part.casefold().rstrip(". ") in (".git", "git~1") for part in rel.split("/"))
 
 
-def safe_path(root: Path, rel: str, allowed: set[str] | list[str] | None = None) -> Path:
+def safe_path(root: Path, rel: str, allowed: set[str] | list[str] | None = None, *, write: bool = False) -> Path:
     """Resolve `rel` inside `root`. Rejects odd spellings, absolute paths, '..' escapes, symlink
-    escapes, .git internals, and (when `allowed` is given) anything not listed."""
+    escapes, .git internals (also behind a link), and (when `allowed` is given) anything not listed.
+    With `write`, no part of the path may be a link."""
     try:
         norm = canonical_path(rel)
     except PathError as e:
@@ -79,7 +81,27 @@ def safe_path(root: Path, rel: str, allowed: set[str] | list[str] | None = None)
     full = (root / norm).resolve()   # follows symlinks for every existing component
     if full != root and root not in full.parents:
         raise GitOpsError(f"path escapes repo (symlink?): {rel}")
+    if _in_git_dir(full.relative_to(root).as_posix()):
+        raise GitOpsError(f"path inside .git not allowed (symlink): {rel}")
+    if write:
+        at = root
+        for part in norm.split("/"):
+            at = at / part
+            if at.is_symlink():
+                raise GitOpsError(f"path is or goes through a symlink, which is never written to: {rel}")
     return full
+
+
+def check_links(root: Path, targets: list[str], context: list[str]) -> None:
+    """Targets must not be links. A context path may be one only if the file it leads to is listed
+    too: otherwise the job would read a file that nobody named."""
+    for rel in targets:
+        safe_path(root, rel, write=True)
+    listed = {*targets, *context}
+    for rel in context:
+        real = safe_path(root, rel).relative_to(root).as_posix()
+        if real != rel and real not in listed:
+            raise GitOpsError(f"context path is a symlink to a file that is not listed: {rel} -> {real}")
 
 
 def _deny_match(rel: str, patterns: list[str]) -> str | None:
@@ -189,19 +211,49 @@ def read_text(root: Path, rel: str, max_bytes: int) -> str | None:
     return None if r is None else r[0]
 
 
+def ignored(root: Path, rels: list[str]) -> list[str]:
+    """Those of `rels` that git ignores (a tracked file never counts as ignored)."""
+    if not rels:
+        return []
+    # check-ignore knows no --literal-pathspecs; it reads names as they are apart from a leading ':'
+    r = _git(root, "check-ignore", "-z", "--stdin", check=False, literal=False,
+             stdin="".join(f"./{x}\0" for x in rels))
+    if r.returncode not in (0, 1):
+        raise GitOpsError(f"git check-ignore failed: {r.stderr.strip()[:200]}")
+    return [x[2:] for x in r.stdout.split("\0") if x]
+
+
+def check_context_not_ignored(root: Path, context: list[str]) -> None:
+    # after links: git refuses a name that goes through one
+    hits = ignored(root, [safe_path(root, rel).relative_to(root).as_posix() for rel in context])
+    if hits:
+        raise GitOpsError("context files are git-ignored, so they may be private: " + ", ".join(hits[:5])
+                          + " (pipeline.allow_ignored_context allows them)")
+
+
 def check_preconditions(root: Path, paths: list[str], protected: list[str]) -> str:
-    """Branch is not protected and target paths have no uncommitted changes. Returns the branch."""
+    """Branch is not protected, and git has a copy of every target as it is now: no uncommitted
+    changes, not ignored, not hidden from `git status`. Returns the branch."""
     branch = current_branch(root)
     if branch == "HEAD":
         raise GitOpsError("detached HEAD: check out a feature branch first")
     if any(fnmatch.fnmatchcase(branch, pat) for pat in protected):
         raise GitOpsError(f"refusing to run on protected branch '{branch}'")
     for rel in paths:
-        safe_path(root, rel)
+        safe_path(root, rel, write=True)
+    hits = ignored(root, paths)
+    if hits:
+        raise GitOpsError("target paths are git-ignored, so git has no copy to go back to: " + ", ".join(hits[:5]))
     r = _git(root, "status", "--porcelain", "--untracked-files=all", "--", *paths)
     if r.stdout.strip():
         dirty = [ln[3:] for ln in r.stdout.splitlines()][:5]
         raise GitOpsError("target paths have uncommitted changes: " + ", ".join(dirty))
+    # 'S' and lower case tags: skip-worktree and assume-unchanged, whose changes status does not show
+    r = _git(root, "ls-files", "-v", "-z", "--", *paths)
+    hidden = [x[2:] for x in r.stdout.split("\0") if x and (x[0] == "S" or x[0].islower())]
+    if hidden:
+        raise GitOpsError("target paths are marked skip-worktree or assume-unchanged, so git would not show changes "
+                          "in them: " + ", ".join(hidden[:5]))
     return branch
 
 
@@ -226,9 +278,9 @@ def apply_write(root: Path, files: dict[str, str], allowed: list[str],
                 formats: dict[str, TextFormat] | None = None) -> None:
     """Write LF `files` to the tree, restoring each existing file's line ends, BOM and final newline."""
     for rel, text in files.items():
-        full = safe_path(root, rel, allowed)
+        full = safe_path(root, rel, allowed, write=True)
         full.parent.mkdir(parents=True, exist_ok=True)
-        full = safe_path(root, rel, allowed)   # re-check after mkdir
+        full = safe_path(root, rel, allowed, write=True)   # re-check after mkdir
         full.write_bytes(encode_text(text, (formats or {}).get(rel, TextFormat())))
 
 
@@ -237,7 +289,7 @@ def write_patch(root: Path, job_id: str, patch_text: str) -> str:
     d = safe_path(root, PATCH_DIR)
     d.mkdir(parents=True, exist_ok=True)
     _ensure_excluded(root)
-    out = safe_path(root, f"{PATCH_DIR}/{job_id}.patch")
+    out = safe_path(root, f"{PATCH_DIR}/{job_id}.patch", write=True)
     out.write_bytes(patch_text.encode("utf-8"))   # bytes: no platform newline translation
     return f"{PATCH_DIR}/{job_id}.patch"
 

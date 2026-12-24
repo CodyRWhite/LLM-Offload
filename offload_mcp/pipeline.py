@@ -238,7 +238,10 @@ class Pipeline:
         allowed = list(dict.fromkeys(canonical_path(p) for p in paths))
         ctx_paths = [p for p in dict.fromkeys(canonical_path(p) for p in context_paths) if p not in allowed]
         await asyncio.to_thread(gitops.check_denied, root, [*allowed, *ctx_paths], pc.deny_list())
+        await asyncio.to_thread(gitops.check_links, root, allowed, ctx_paths)
         await asyncio.to_thread(gitops.check_preconditions, root, allowed, pc.protected_branches)
+        if not pc.allow_ignored_context:
+            await asyncio.to_thread(gitops.check_context_not_ignored, root, ctx_paths)
 
         draft_models = self.cfg.models.draft.get(task) or []
         if not draft_models:

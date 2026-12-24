@@ -122,6 +122,8 @@ class PipelineCfg(BaseModel):
     # built-in list; deny_defaults: false switches the built-in list off.
     deny_paths: list[str] = Field(default_factory=list)
     deny_defaults: bool = True
+    # Files that git ignores are never targets. As context they are refused too, unless this is on.
+    allow_ignored_context: bool = False
     flag_patterns: list[str] = Field(default_factory=lambda: list(DEFAULT_FLAG_PATTERNS))
     max_flagged: int = 30
     max_summary_chars: int = 300
