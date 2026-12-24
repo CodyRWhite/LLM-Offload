@@ -175,6 +175,7 @@ def test_learned_slow_speed_still_triggers_busy():
     cfg = Config.model_validate({})
     r = Router(cfg, GatewayBackend(cfg.gateway, make_transport(FakeGateway())))
     r.record_result("slow", 1000, 1000000.0, 1000.0)                   # 1 tps -> 3000 s
+    r.record_result("slow", 1000, 1000000.0, 1000.0)                   # two samples lock a group out
     with pytest.raises(NoCapacityError):
         asyncio.run(r.acquire("docs", ["slow"]).__aenter__())
 
@@ -192,8 +193,9 @@ def test_a_group_excluded_by_its_learned_speed_gets_another_try():
     t = [1000.0]
     cfg = Config.model_validate({})
     r = Router(cfg, GatewayBackend(cfg.gateway, make_transport(FakeGateway())), clock=lambda: t[0])
-    r.record_result("qwen3-coder-next", 1000, 1000000.0, 1000.0)    # 1 tps, measured
-    r.record_result("qwen3-coder:30b", 1000, 1000000.0, 1000.0)
+    for m in MODELS:
+        r.record_result(m, 1000, 1000000.0, 1000.0)                 # 1 tps, measured twice
+        r.record_result(m, 1000, 1000000.0, 1000.0)
 
     async def admitted():
         try:
@@ -206,7 +208,9 @@ def test_a_group_excluded_by_its_learned_speed_gets_another_try():
     t[0] += 299
     assert asyncio.run(admitted()) is False and asyncio.run(r.status())["local_available"] is False
     t[0] += 2
-    assert asyncio.run(r.status())["local_available"] is True and asyncio.run(admitted()) is True
+    assert asyncio.run(r.status())["local_available"] is False       # a status request only reads
+    assert asyncio.run(admitted()) is True                           # a job forgets the speed, and is the try
+    assert asyncio.run(r.status())["local_available"] is True
 
 
 def test_critic_wait_follows_its_real_reply_length_and_never_grows_past_the_configured_one():
@@ -216,3 +220,79 @@ def test_critic_wait_follows_its_real_reply_length_and_never_grows_past_the_conf
     assert r.est_wait("qwen3:32b", "critic") == pytest.approx(5.0)
     r.record_result("qwen3:32b", 100000, 12500000.0, 1.0, "critic")
     assert r.est_wait("qwen3:32b", "critic") == pytest.approx(100.0)
+
+
+# ---- what a speed sample may do (made-up clock throughout) ----
+def default_router(t, **router):
+    cfg = Config.model_validate({"models": {"draft": {"docs": ["g1", "g2"]}}, "router": router})
+    return cfg, Router(cfg, GatewayBackend(cfg.gateway, make_transport(FakeGateway())), clock=lambda: t[0])
+
+
+def test_one_slow_start_does_not_take_a_group_out():
+    """300 tokens after 22 s (prompt reading and a model load took most of it) is 13.6 tok/s; with the
+    default 3000 expected tokens that is 220 s > 120 s. One sample may speed a group up, never lock it out."""
+    t = [0.0]
+    cfg, r = default_router(t)
+    r.record_result("g1", 300, 22000.0, 22.0)
+    assert r.get_tps("g1") == pytest.approx(300 / 22)                  # shown as measured
+    assert r.est_wait("g1", "docs") == 0.0                             # no seed: still unknown for admission
+    assert r.ready("docs", ["g1", "g2"]) == ["g1", "g2"]
+    r.record_result("g1", 300, 22000.0, 22.0)                          # a second one says the same: now it counts
+    assert r.est_wait("g1", "docs") == pytest.approx(220.0)
+    assert r.ready("docs", ["g1", "g2"]) == ["g2"]
+
+
+def test_one_sample_can_speed_a_seeded_group_up_but_not_slow_it_down():
+    t = [0.0]
+    cfg, r = default_router(t, default_tps={"g1": 50.0})
+    r.record_result("g1", 300, 22000.0, 22.0)                          # 13.6: slower than the seed, not believed
+    assert r.est_wait("g1", "docs") == pytest.approx(3000 / 50)
+    r.tps.pop("g1"), r.samples.pop("g1")
+    r.record_result("g1", 1000, 10000.0, 10.0)                         # 100 tok/s: faster, believed at once
+    assert r.est_wait("g1", "docs") == pytest.approx(30.0)
+
+
+def test_a_small_job_is_waited_for_by_its_own_size():
+    t = [0.0]
+    cfg, r = default_router(t)
+    for _ in range(2):
+        r.record_result("g1", 300, 22000.0, 22.0)                      # 13.6 tok/s, measured twice
+    assert r.est_wait("g1", "docs") == pytest.approx(220.0)            # the configured 3000 tokens
+    assert r.est_wait("g1", "docs", out_tokens=300) == pytest.approx(300 / (300 / 22))    # a 300-token job: 22 s
+    assert r.est_wait("g1", "docs", out_tokens=10) == pytest.approx(200 / (300 / 22))     # never below min_sample_tokens
+    assert r.ready("docs", ["g1"], out_tokens=300) == ["g1"]
+    assert r.ready("docs", ["g1"]) == []
+
+
+def test_a_callers_small_wait_limit_does_not_delete_a_correct_speed():
+    t = [1000.0]
+    cfg, r = default_router(t)
+    for _ in range(2):
+        r.record_result("g1", 3000, 60000.0, 60.0)                     # 50 tok/s: a 3000-token job takes 60 s
+    t[0] += 400                                                        # older than relearn_after_s (300)
+    for _ in range(2):
+        assert r.ready("docs", ["g1"], max_wait_s=5) == []             # busy for this caller...
+        assert r.get_tps("g1") == pytest.approx(50.0)                  # ...and the speed is still known
+    assert r.ready("docs", ["g1"]) == ["g1"]                           # 60 s fits the configured 120 s
+
+
+def test_a_long_queue_does_not_delete_a_correct_speed():
+    t = [1000.0]
+    cfg, r = default_router(t)
+    for _ in range(2):
+        r.record_result("g1", 3000, 60000.0, 60.0)
+    t[0] += 400
+    r.inflight = 2                                                     # three waves of 60 s: over 120 s
+    assert r.ready("docs", ["g1"]) == []
+    assert r.get_tps("g1") == pytest.approx(50.0)
+
+
+def test_a_speed_that_excludes_under_the_configured_limit_with_an_empty_queue_is_forgotten_after_a_while():
+    t = [1000.0]
+    cfg, r = default_router(t)
+    for _ in range(2):
+        r.record_result("g1", 1000, 100000.0, 100.0)                   # 10 tok/s: 300 s for 3000 tokens
+    t[0] += 299
+    assert r.ready("docs", ["g1"]) == [] and r.get_tps("g1") == pytest.approx(10.0)
+    t[0] += 2
+    assert r.ready("docs", ["g1"]) == ["g1"] and r.get_tps("g1") is None

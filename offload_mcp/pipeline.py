@@ -183,7 +183,7 @@ class Pipeline:
         meta = CallMeta(job.job_id, job.task, stage, job.rounds, job.fallback_model)
         models = self._fit(models, messages, out_tokens, file_bytes)
         try:
-            async with self.router.acquire(kind, models, max_wait_s) as slot:
+            async with self.router.acquire(kind, models, max_wait_s, out_tokens=out_tokens) as slot:
                 busy: list[str] = []
                 broken: list[str] = []
                 full: list[str] = []
@@ -316,7 +316,7 @@ class Pipeline:
         # Ask only for groups that can take the job: the service may reserve a slot on any of them.
         first = build_draft_messages(task=task, brief=brief, allowed_paths=allowed, context=context, targets=originals)
         draft_models = self._fit(draft_models, first, target_tokens * 1.15, file_bytes)
-        groups = self.router.ready(task, draft_models, max_wait_s) or draft_models
+        groups = self.router.ready(task, draft_models, max_wait_s, target_tokens * 1.15) or draft_models
         try:
             async with self.leases.hold(job_id=job_id, task=task, groups=groups, est_tokens=est_tokens,
                                         **self.telemetry.labels()) as lease:

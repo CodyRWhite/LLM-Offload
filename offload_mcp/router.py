@@ -47,6 +47,7 @@ class Router:
         self.inflight_by_group: dict[str, int] = {}
         self.tps: dict[str, float] = {}             # learned speed per group
         self.tps_at: dict[str, float] = {}          # when its last sample came in
+        self.samples: dict[str, int] = {}           # how many replies the learned speed rests on
         self.critic_tokens: float | None = None     # learned length of a critic reply
         self.cooldown_until = 0.0
 
@@ -74,6 +75,9 @@ class Router:
         v = self.tps.get(model)
         if v:
             return v
+        return self.seed_tps(model)
+
+    def seed_tps(self, model: str) -> float | None:
         g = self.cfg.group(model)
         if g and g.tps:
             return g.tps
@@ -114,11 +118,12 @@ class Router:
                                     self.cfg.group(m).context_tokens else float("inf")))
         return out
 
-    def ready(self, kind: str, models: list[str], max_wait_s: float | None = None) -> list[str]:
+    def ready(self, kind: str, models: list[str], max_wait_s: float | None = None,
+              out_tokens: float | None = None) -> list[str]:
         """Those of `models` that would be admitted right now."""
         limit = self.cfg.router.max_wait_s if max_wait_s is None else max_wait_s
-        self.forget_stale_exclusions(kind, models, limit)
-        return [m for m in models if not self.group_full(m) and self.est_wait(m, kind) <= limit]
+        self.forget_stale_exclusions(kind, models)
+        return [m for m in models if not self.group_full(m) and self.est_wait(m, kind, out_tokens) <= limit]
 
     def record_result(self, model: str, completion_tokens: int | None, duration_ms: float | None,
                       wall_s: float, kind: str | None = None) -> None:
@@ -143,45 +148,66 @@ class Router:
         prev = self.tps.get(model)
         self.tps[model] = obs if prev is None else a * obs + (1 - a) * prev
         self.tps_at[model] = self.clock()
+        self.samples[model] = self.samples.get(model, 0) + 1
 
-    def forget_stale_exclusions(self, kind: str, models: list[str], max_wait_s: float) -> None:
-        """Drop a learned speed that keeps a group out and is older than relearn_after_s. An excluded
-        group is never called, so without this it could never show that it has recovered."""
+    def forget_stale_exclusions(self, kind: str, models: list[str]) -> None:
+        """Drop a learned speed that keeps a group out of the configured router.max_wait_s even with an
+        empty queue, once it is older than relearn_after_s. An excluded group is never called, so
+        without this it could never show that it has recovered. A caller's own smaller wait limit or a
+        long queue is no reason to forget a speed, and neither is a status request (it only reads)."""
         for m in models:
-            if m in self.tps and self.est_wait(m, kind) > max_wait_s:
+            if m in self.tps and self.est_wait(m, kind, queued=False) > self.cfg.router.max_wait_s:
                 if self.clock() - self.tps_at.setdefault(m, self.clock()) >= self.cfg.router.relearn_after_s:
                     del self.tps[m], self.tps_at[m]
+                    self.samples.pop(m, None)
                     log.info("forgot the measured speed of %s; it gets another try", m)
 
-    def est_wait(self, model: str, kind: str) -> float:
+    def wait_tps(self, model: str) -> float | None:
+        """The speed a wait is estimated with. One reply says little (prompt reading or a model load
+        can be most of its time), so a single sample may make a group look faster than its seed but never
+        slower: it takes two to lock a group out."""
+        learned = self.tps.get(model)
+        if learned and self.samples.get(model) == 1:
+            seed = self.seed_tps(model)
+            return max(learned, seed) if seed else None
+        return learned or self.seed_tps(model)
+
+    def est_wait(self, model: str, kind: str, out_tokens: float | None = None, queued: bool = True) -> float:
         """Estimated seconds for one more call. An unknown speed gives 0: the model starts usable
-        and its speed is learned from the first real response."""
-        tps = self.get_tps(model)
+        and its speed is learned from the first real response. `out_tokens`: what this job's own reply
+        is expected to hold (a draft is about the size of its files); without it the configured
+        expected_tokens for the kind. `queued=False`: as if nothing else were in flight."""
+        tps = self.wait_tps(model)
         if tps is None:
             return 0.0
-        exp = self.cfg.router.expected_tokens.get(kind, 3000.0)
-        if kind == "critic" and self.critic_tokens is not None:
-            exp = min(exp, self.critic_tokens)      # only ever shortens the wait
+        rc = self.cfg.router
+        exp = rc.expected_tokens.get(kind, 3000.0)
+        if kind == "critic":
+            if self.critic_tokens is not None:
+                exp = min(exp, self.critic_tokens)      # only ever shortens the wait
+        elif out_tokens:
+            exp = max(out_tokens, float(rc.min_sample_tokens))
         # a configured group is a separate set of servers: its own queue counts, not the whole process
         g = self.cfg.group(model)
-        queue = self.group_inflight(model) if g else self.inflight
+        queue = 0 if not queued else self.group_inflight(model) if g else self.inflight
         waves = queue // g.concurrency + 1 if g and g.concurrency else queue + 1
         return waves * exp / max(tps, 1e-6)
 
-    def _try_reserve(self, kind: str, models: list[str], max_wait_s: float) -> tuple[Slot | None, str, float | None]:
+    def _try_reserve(self, kind: str, models: list[str], max_wait_s: float,
+                     out_tokens: float | None = None) -> tuple[Slot | None, str, float | None]:
         if self.in_cooldown():
             return None, f"gateway cooling down for {self.cooldown_remaining():.0f}s", None
         if not models:
             return None, "no models configured", None
         if self.inflight >= self.slots:
-            best = min((self.est_wait(m, kind) for m in models), default=None)
+            best = min((self.est_wait(m, kind, out_tokens) for m in models), default=None)
             return None, f"all {self.slots} agent slots in use", best
         free = [m for m in models if not self.group_full(m)]
         if not free:
             return None, "every model group that fits is at its concurrency limit", None
         models = free
-        self.forget_stale_exclusions(kind, models, max_wait_s)
-        ests = [(m, self.est_wait(m, kind)) for m in models]
+        self.forget_stale_exclusions(kind, models)
+        ests = [(m, self.est_wait(m, kind, out_tokens)) for m in models]
         best = min(e for _m, e in ests)
         ok = [m for m, e in ests if e <= max_wait_s]
         if not ok:
@@ -191,7 +217,7 @@ class Router:
 
     @asynccontextmanager
     async def acquire(self, kind: str, models: list[str], max_wait_s: float | None = None,
-                      queue_wait_s: float | None = None) -> AsyncIterator[Slot]:
+                      queue_wait_s: float | None = None, out_tokens: float | None = None) -> AsyncIterator[Slot]:
         """Reserve a global slot; raise NoCapacityError if none is available in time.
 
         `kind` is the expected_tokens key (docs/code/critic). A cooldown never queues: it
@@ -202,7 +228,7 @@ class Router:
         queue_wait = rc.queue_wait_s if queue_wait_s is None else queue_wait_s
         deadline = self.clock() + queue_wait
         while True:
-            slot, reason, best = self._try_reserve(kind, models, max_wait)
+            slot, reason, best = self._try_reserve(kind, models, max_wait, out_tokens)
             if slot:
                 break
             remaining = deadline - self.clock()
@@ -224,9 +250,6 @@ class Router:
                 kinds.setdefault(n, task)
         for n in m.critic:
             kinds.setdefault(n, "critic")
-        for n, k in kinds.items():
-            self.forget_stale_exclusions(k, [n], self.cfg.router.max_wait_s)
-
         def entry(n: str, k: str) -> dict:
             t = self.get_tps(n)
             e: dict = {"tps": None if t is None else round(t, 1), "est_wait_s": round(self.est_wait(n, k), 1)}
