@@ -334,3 +334,34 @@ def test_flagged_capped_at_30(repo, tmp_path):
     assert "SOURCE" not in node.chat_calls[0]["messages"][1]["content"]
     assert "CONTEXT FILE (read-only): docs/a.md" in node.chat_calls[0]["messages"][1]["content"]
     assert records(tmp_path)[0]["flags"] == 40
+
+
+# ---- a 5xx from one model group moves on to the next group ----
+@pytest.mark.parametrize("code", [500, 502, 504])
+def test_5xx_from_one_group_tries_the_next_group(repo, tmp_path, code):
+    node = FakeGateway()
+    node.status_by_model = {"qwen3-coder-next": code}
+    node.responses = [GOOD, "[]"]
+    cfg, p = build(tmp_path, node)
+    res = go(p, repo)
+    assert res["status"] == "done" and res["model"] == "qwen3-coder:30b"
+    assert [c["model"] for c in node.chat_calls[:2]] == ["qwen3-coder-next", "qwen3-coder:30b"]
+    assert not p.router.in_cooldown()          # a server error is not a capacity signal
+
+
+def test_5xx_from_every_group_is_failed_retryable_and_names_the_groups(repo, tmp_path):
+    node = FakeGateway()
+    node.status_chat = 500
+    cfg, p = build(tmp_path, node)
+    res = go(p, repo)
+    assert res["status"] == "failed" and res["retryable"] is True
+    assert "qwen3-coder-next" in res["reason"] and "qwen3-coder:30b" in res["reason"]
+    assert not p.router.in_cooldown()
+
+
+def test_5xx_then_503_is_busy(repo, tmp_path):
+    node = FakeGateway()
+    node.status_by_model = {"qwen3-coder-next": 500, "qwen3-coder:30b": 503}
+    cfg, p = build(tmp_path, node)
+    res = go(p, repo)
+    assert res["status"] == "busy" and p.router.in_cooldown()

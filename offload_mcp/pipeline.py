@@ -128,16 +128,25 @@ class Pipeline:
 
     async def _llm(self, job: _Job, stage: str, kind: str, models: list[str],
                    messages: list[dict[str, str]], max_wait_s: float | None) -> tuple[str, ChatResult]:
-        """One chat call through the gateway. Tries each admissible model group in order; a 429/503
-        moves to the next, and when all are exhausted the router cools down and the job is busy."""
+        """One chat call through the gateway. Tries each admissible model group in order.
+
+        429/503 (no capacity) and 5xx or malformed replies (that group's servers are failing) both
+        move on to the next group: another group is served by other deployments and may be healthy.
+        A 5xx is not a capacity signal, so it never starts the cooldown. When every group failed:
+        any 429/503 among them -> cooldown and busy; only errors -> failed, retryable. A connection
+        failure stops at once (all groups share the gateway), and so does a 4xx (the request itself
+        is wrong)."""
         meta = CallMeta(job.job_id, job.task, stage, job.rounds, job.fallback_model)
         try:
             async with self.router.acquire(kind, models, max_wait_s) as slot:
+                busy: list[str] = []
+                broken: list[str] = []
                 for model in slot.models:
                     try:
                         res = await self.backend.chat(model, messages, meta)
                     except BusyError as e:
                         log.warning("%s call: %s", stage, e)
+                        busy.append(model)
                         continue
                     except GatewayDownError as e:
                         self.router.cooldown()
@@ -145,11 +154,18 @@ class Pipeline:
                     except JobFailedError as e:
                         raise _Stop("failed", e.reason, False) from None
                     except BackendError as e:
-                        raise _Stop("failed", f"gateway error: {e}", True) from None
+                        log.warning("%s call on %s failed, trying the next group: %s", stage, model, e)
+                        broken.append(f"{model}: {e}"[:150])
+                        continue
                     self.router.record_result(model, res.completion_tokens, res.duration_ms, res.wall_s)
                     return model, res
-                self.router.cooldown()
-                raise self._unavailable(job, "gateway busy (429/503) for " + ", ".join(slot.models))
+                if busy:
+                    self.router.cooldown()
+                    why = "gateway busy (429/503) for " + ", ".join(busy)
+                    if broken:
+                        why += "; errors from " + "; ".join(broken)
+                    raise self._unavailable(job, why)
+                raise _Stop("failed", "gateway error from every model group: " + "; ".join(broken)[:300], True)
         except NoCapacityError as nc:
             raise self._unavailable(job, nc.reason, nc.best_est_wait_s) from None
 
