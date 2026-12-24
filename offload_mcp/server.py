@@ -68,8 +68,9 @@ def create_server(config: Optional[Config] = None, config_path: Optional[str] = 
 
         Pass paths, never contents. brief: self-contained instructions. paths: repo-relative files the
         model may change (nonexistent ones may be created; nothing else can be touched). context_paths:
-        read-only source-of-truth files. repo: absolute repo path; it must be on a branch other than
-        main/integration with no uncommitted changes in `paths`.
+        read-only source-of-truth files. repo: absolute repo path; it must be on a branch that is not
+        protected (main/integration by default) with no uncommitted changes in `paths`. Secrets (.env,
+        keys, secrets folders and the like) are refused in both lists: do not pass them.
         fallback_model: the cloud model you would run this job on yourself (and will, if this returns
         busy or failed). Used for cost accounting.
         mode=write (default) writes the edits to the working tree, uncommitted. mode=patch writes
@@ -77,7 +78,8 @@ def create_server(config: Optional[Config] = None, config_path: Optional[str] = 
         ever committed or pushed.
 
         Returns {status, job_id, route, fallback_model, node, model, summary, diffstat, flagged:[{file,hunk,reason}],
-        patch_path, rounds}. Review each flagged hunk (hunk is the '@@ -a,b +c,d @@' header; use
+        patch_path, rounds, critic}. If critic_skipped is true the local critic did not run: read the FULL diff, not only the
+        flagged hunks. Review each flagged hunk (hunk is the '@@ -a,b +c,d @@' header; use
         `git diff -U3 -- <file>`), then commit if satisfied. Flagged always includes code blocks, shell
         commands, config and hardware-sensitive content.
         status=busy means local capacity is unavailable (reason, best_est_wait_s): do not wait or retry;

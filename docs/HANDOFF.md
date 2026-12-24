@@ -31,7 +31,7 @@ Route documentation phases (and later simple code edits) through the `offload-mc
 - Commits are authored as **Cody White <56890437+CodyRWhite@users.noreply.github.com>**, with no Claude co-author and no "generated with" footer.
 - Back up any file you replace and keep a rollback path. Before deploying, diff against what's currently running.
 - **Stop and ask the owner** before anything on the model servers, the gateway host, LiteLLM, Postgres or Open WebUI: env changes, service restarts, model pulls, key creation, firewall rules. Those are deploys. Prepare the exact commands and wait for their approval.
-- Never ask the owner to paste secrets (LiteLLM master or virtual keys, database passwords, webhook tokens). Give him a command that prompts for them (`read -rs VAR`) and writes them to a `chmod 600` env file.
+- Never ask the owner to paste secrets (LiteLLM master or virtual keys, database passwords, webhook tokens). Give them a command that prompts for them (`read -rs VAR`) and writes them to a `chmod 600` env file.
 - If the project has a workboard, keep it current as you go. Anything needing the owner's decision or a physical check goes to blocked.
 
 ## Steps
