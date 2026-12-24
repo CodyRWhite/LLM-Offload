@@ -170,7 +170,7 @@ class Pipeline:
 
     async def _llm(self, job: _Job, stage: str, kind: str, models: list[str],
                    messages: list[dict[str, str]], max_wait_s: float | None, *,
-                   out_tokens: float = 0.0, file_bytes: int = 0) -> tuple[str, ChatResult]:
+                   out_tokens: float = 0.0, file_bytes: int = 0, bound: bool = False) -> tuple[str, ChatResult]:
         """One chat call through the gateway. Tries each admissible model group in order.
 
         429/503 (no capacity) and 5xx or malformed replies (that group's servers are failing) both
@@ -178,7 +178,8 @@ class Pipeline:
         A 5xx is not a capacity signal, so it never starts the cooldown. When every group failed:
         any 429/503 among them -> cooldown and busy; only errors -> failed, retryable. A connection
         failure stops at once (all groups share the gateway), and so does a 4xx (the request itself
-        is wrong)."""
+        is wrong). `bound`: a lease names the only group this job may use, so its 429 says nothing
+        about the others and starts no cooldown."""
         meta = CallMeta(job.job_id, job.task, stage, job.rounds, job.fallback_model)
         models = self._fit(models, messages, out_tokens, file_bytes)
         try:
@@ -220,7 +221,8 @@ class Pipeline:
                     self.router.record_result(model, ct, res.duration_ms, res.wall_s, kind)
                     return model, res
                 if busy:
-                    self.router.cooldown(retry_after)
+                    if not bound:
+                        self.router.cooldown(retry_after)
                     why = "gateway busy (429/503) for " + ", ".join(busy)
                     if broken:
                         why += "; errors from " + "; ".join(broken)
@@ -307,13 +309,17 @@ class Pipeline:
         est_tokens = int(sum(len(t) for t in [brief, *context.values(), *(o for o in originals.values() if o)])
                          / self.cfg.router.chars_per_token + target_tokens * 1.15
                          + self.cfg.router.context_reserve_tokens)
+        # Ask only for groups that can take the job: the service may reserve a slot on any of them.
+        first = build_draft_messages(task=task, brief=brief, allowed_paths=allowed, context=context, targets=originals)
+        draft_models = self._fit(draft_models, first, target_tokens * 1.15, file_bytes)
+        groups = self.router.ready(task, draft_models, max_wait_s) or draft_models
         try:
-            async with self.leases.hold(job_id=job_id, task=task, groups=draft_models, est_tokens=est_tokens,
+            async with self.leases.hold(job_id=job_id, task=task, groups=groups, est_tokens=est_tokens,
                                         **self.telemetry.labels()) as lease:
                 job.lease = lease
                 job.budget = None if lease.mode == "off" else lease.mode
-                if lease.group in draft_models:     # the service pinned a group: try it first
-                    draft_models = [lease.group, *(m for m in draft_models if m != lease.group)]
+                if lease.mode == "leased":     # the job holds a slot there and nowhere else
+                    draft_models = [lease.group] if lease.group else groups
                 errors: list[str] | None = None
                 for rnd in range(1, pc.max_rounds + 1):
                     job.rounds = rnd
@@ -321,7 +327,8 @@ class Pipeline:
                     msgs = build_draft_messages(task=task, brief=brief, allowed_paths=allowed, context=context,
                                                 targets=originals, errors=errors)
                     model, res = await self._llm(job, "draft", task, draft_models, msgs, max_wait_s,
-                                                 out_tokens=target_tokens * 1.15, file_bytes=file_bytes)
+                                                 out_tokens=target_tokens * 1.15, file_bytes=file_bytes,
+                                                 bound=lease.group is not None)
                     stat = self._stat("draft", model, res, rnd)
                     job.calls.append(stat)
                     draft = parse_draft(res.text)

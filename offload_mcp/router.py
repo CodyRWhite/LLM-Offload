@@ -114,6 +114,12 @@ class Router:
                                     self.cfg.group(m).context_tokens else float("inf")))
         return out
 
+    def ready(self, kind: str, models: list[str], max_wait_s: float | None = None) -> list[str]:
+        """Those of `models` that would be admitted right now."""
+        limit = self.cfg.router.max_wait_s if max_wait_s is None else max_wait_s
+        self.forget_stale_exclusions(kind, models, limit)
+        return [m for m in models if not self.group_full(m) and self.est_wait(m, kind) <= limit]
+
     def record_result(self, model: str, completion_tokens: int | None, duration_ms: float | None,
                       wall_s: float, kind: str | None = None) -> None:
         """Fold one completed call into the model's tokens/sec EWMA.

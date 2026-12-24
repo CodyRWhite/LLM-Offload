@@ -11,7 +11,7 @@ from offload_mcp.lease import LeaseBusy, LeaseClient, LeaseRejected
 from offload_mcp.pipeline import Pipeline
 from offload_mcp.router import Router
 from offload_mcp.telemetry import Telemetry
-from test_pipeline import GOOD, api_key, build, git, go, records, repo  # noqa: F401
+from test_pipeline import GOOD, ORIG, api_key, build, git, go, records, repo  # noqa: F401
 
 
 def client(svc, **cfg):
@@ -154,7 +154,7 @@ def test_pipeline_runs_unbudgeted_when_the_service_is_down(repo, tmp_path):
     assert records(tmp_path)[0]["budget"] == "unbudgeted"
 
 
-def test_service_can_pin_the_group_to_try_first(repo, tmp_path):
+def test_the_service_chooses_the_group(repo, tmp_path):
     svc = FakeLeaseService()
     svc.pin = "qwen3-coder:30b"
     gw = FakeGateway()
@@ -334,3 +334,63 @@ def test_a_cancelled_job_gives_its_lease_back_and_writes_a_record(repo, tmp_path
     (rec,) = records(tmp_path)
     assert rec["job_id"] == "gone" and rec["route"] == "cancelled" and rec["est_savings_tokens"] <= 0
     assert p.router.inflight == 0 and p._targets == set()
+
+
+# ---- only groups that fit are asked for, and the granted one is binding ----
+def two_sizes(tmp_path, gw, svc, **over):
+    cfg, p = build(tmp_path, gw, models={"draft": {"docs": ["small", "large"]}, "critic": ["critic"]},
+                   groups={"small": {"context_tokens": 4000, "concurrency": 1}, "large": {"context_tokens": 200000}},
+                   lease={"url": "http://lease.invalid"}, **over)
+    p.leases = client(svc)
+    return p
+
+
+def test_groups_that_are_too_small_are_not_asked_for(repo, tmp_path):
+    (repo / "docs" / "a.md").write_text(ORIG + "filler line of text\n" * 2000)
+    git(repo, "commit", "-qam", "big")
+    svc = FakeLeaseService()
+    gw = FakeGateway()
+    p = two_sizes(tmp_path, gw, svc)
+    go(p, repo)
+    assert svc.granted[0]["groups"] == ["large"]
+
+
+def test_a_job_that_fits_nowhere_asks_for_no_lease(repo, tmp_path):
+    (repo / "docs" / "a.md").write_text(ORIG * 100)
+    git(repo, "commit", "-qam", "big")
+    svc = FakeLeaseService()
+    cfg, p = build(tmp_path, FakeGateway(), models={"draft": {"docs": ["small"]}}, groups={"small": {"context_tokens": 100}})
+    p.leases = client(svc)
+    assert "too large" in go(p, repo)["reason"] and svc.requests == []
+
+
+@pytest.mark.parametrize("code,status", [(429, "busy"), (500, "failed")])
+def test_a_job_never_leaves_the_group_it_holds_a_slot_for(repo, tmp_path, code, status):
+    svc = FakeLeaseService()
+    svc.pin = "small"
+    gw = FakeGateway()
+    gw.status_by_model = {"small": code}
+    gw.responses = [GOOD, "[]"]
+    p = two_sizes(tmp_path, gw, svc)
+    res = go(p, repo)
+    assert res["status"] == status and [c["model"] for c in gw.chat_calls] == ["small"]
+    assert svc.leases == {} and not p.router.in_cooldown()          # the other group may still be free
+
+
+def test_a_group_that_is_full_in_this_process_is_not_asked_for(repo, tmp_path):
+    svc = FakeLeaseService()
+    gw = FakeGateway()
+    gw.responses = [GOOD, "[]"]
+    p = two_sizes(tmp_path, gw, svc)
+    p.router.begin_call("small")
+    assert go(p, repo)["model"] == "large" and svc.granted[0]["groups"] == ["large"]
+
+
+def test_a_grant_for_a_group_that_was_not_asked_for_is_given_back(repo, tmp_path):
+    svc = FakeLeaseService()
+    svc.pin = "elsewhere"
+    gw = FakeGateway()
+    gw.responses = [GOOD, "[]"]
+    p = two_sizes(tmp_path, gw, svc)
+    res = go(p, repo)
+    assert res["status"] == "done" and res["unbudgeted"] is True and svc.leases == {}
