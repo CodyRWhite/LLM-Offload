@@ -151,3 +151,29 @@ def test_status_shape_and_availability():
     r.cooldown()
     st = asyncio.run(r.status())
     assert st["cooldown_s"] > 0 and st["local_available"] is False
+
+
+# ---- finding: an unlisted model must start usable, then be learned ----
+def test_unlisted_model_is_admitted_with_default_config_and_speed_is_learned():
+    cfg = Config.model_validate({})          # shipped defaults: no default_tps at all
+    gw = FakeGateway()
+    r = Router(cfg, GatewayBackend(cfg.gateway, make_transport(gw)))
+
+    async def go():
+        async with r.acquire("docs", ["unlisted-model"]) as s:
+            assert s.models == ["unlisted-model"]
+        r.record_result("unlisted-model", 1000, 20000.0, 20.0)     # 50 tps observed
+        assert r.get_tps("unlisted-model") == pytest.approx(50.0)
+        return await r.status()
+
+    st = asyncio.run(go())
+    assert st["models"]["qwen3-coder-next"]["tps"] is None         # unknown, not a made-up number
+    assert st["local_available"] is True
+
+
+def test_learned_slow_speed_still_triggers_busy():
+    cfg = Config.model_validate({})
+    r = Router(cfg, GatewayBackend(cfg.gateway, make_transport(FakeGateway())))
+    r.record_result("slow", 100, 100000.0, 100.0)                   # 1 tps -> 3000 s
+    with pytest.raises(NoCapacityError):
+        asyncio.run(r.acquire("docs", ["slow"]).__aenter__())

@@ -61,7 +61,8 @@ class Router:
         self.cooldown_until = self.clock() + self.cfg.router.cooldown_s
         log.warning("gateway busy or unreachable; new jobs return busy for %.0fs", self.cfg.router.cooldown_s)
 
-    def get_tps(self, model: str) -> float:
+    def get_tps(self, model: str) -> float | None:
+        """Learned tokens/sec, else the configured seed, else None (speed not known yet)."""
         v = self.tps.get(model)
         if v:
             return v
@@ -85,8 +86,13 @@ class Router:
         self.tps[model] = obs if prev is None else a * obs + (1 - a) * prev
 
     def est_wait(self, model: str, kind: str) -> float:
+        """Estimated seconds for one more call. An unknown speed gives 0: the model starts usable
+        and its speed is learned from the first real response."""
+        tps = self.get_tps(model)
+        if tps is None:
+            return 0.0
         exp = self.cfg.router.expected_tokens.get(kind, 3000.0)
-        return (self.inflight + 1) * exp / max(self.get_tps(model), 1e-6)
+        return (self.inflight + 1) * exp / max(tps, 1e-6)
 
     def _try_reserve(self, kind: str, models: list[str], max_wait_s: float) -> tuple[Slot | None, str, float | None]:
         if self.in_cooldown():
@@ -138,7 +144,9 @@ class Router:
                 kinds.setdefault(n, task)
         for n in m.critic:
             kinds.setdefault(n, "critic")
-        models = {n: {"tps": round(self.get_tps(n), 1), "est_wait_s": round(self.est_wait(n, k), 1)}
+        models = {n: {"tps": None if (t := self.get_tps(n)) is None else round(t, 1),
+                      "tps_known": self.get_tps(n) is not None,
+                      "est_wait_s": round(self.est_wait(n, k), 1)}
                   for n, k in kinds.items()}
         draft_models = m.draft.get("docs") or next(iter(m.draft.values()), [])
         draft_ok = any(self.est_wait(n, "docs") <= self.cfg.router.max_wait_s for n in draft_models)

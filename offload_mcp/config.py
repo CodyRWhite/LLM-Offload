@@ -63,9 +63,10 @@ class RouterCfg(BaseModel):
     expected_tokens: dict[str, float] = Field(
         default_factory=lambda: {"docs": 3000.0, "code": 3000.0, "critic": 800.0}
     )
-    # Seed tokens/sec per model group until real responses refine the EWMA.
+    # Seed tokens/sec per model group until real responses refine the EWMA. A group with no seed
+    # starts usable (estimated wait 0) and its speed is learned from the first response.
     default_tps: dict[str, float] = Field(default_factory=dict)
-    default_tps_fallback: float = 20.0
+    default_tps_fallback: float | None = None   # optional seed for every group not listed above
 
 
 class PipelineCfg(BaseModel):
