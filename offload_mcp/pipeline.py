@@ -78,6 +78,7 @@ class Pipeline:
                  leases: LeaseClient | None = None) -> None:
         self.cfg, self.backend, self.router, self.telemetry = cfg, backend, router, telemetry
         self.leases = leases or LeaseClient(cfg.lease)
+        self._targets: set[str] = set()    # files that a running job of this process may write
 
     # ------------------------------------------------------------------ public
     async def run(self, *, task: str, brief: str, paths: list[str], repo: str,
@@ -98,6 +99,8 @@ class Pipeline:
                                          mode, max_wait_s)
         except _Stop as s:
             result = self._stopped(job, job_id, s)
+        except gitops.ChangedError as e:
+            result = self._stopped(job, job_id, _Stop("failed", e.reason, True))
         except (gitops.GitOpsError, PathError) as e:
             result = self._stopped(job, job_id, _Stop("failed", e.reason, False))
         except Exception as e:   # never let one job take the server down
@@ -237,6 +240,20 @@ class Pipeline:
         root: Path = await asyncio.to_thread(gitops.resolve_repo, repo)
         allowed = list(dict.fromkeys(canonical_path(p) for p in paths))
         ctx_paths = [p for p in dict.fromkeys(canonical_path(p) for p in context_paths) if p not in allowed]
+        # One job per file at a time: two results for one file would overwrite each other.
+        claim = {str(root / p).casefold() for p in allowed}
+        taken = [p for p in allowed if str(root / p).casefold() in self._targets]
+        if taken:
+            raise _Stop("busy", "another offload job in this session is working on " + ", ".join(taken[:5]))
+        self._targets |= claim
+        try:
+            return await self._work(job, job_id, task, brief, root, allowed, ctx_paths, mode, max_wait_s)
+        finally:
+            self._targets -= claim
+
+    async def _work(self, job: _Job, job_id: str, task: str, brief: str, root: Path, allowed: list[str],
+                    ctx_paths: list[str], mode: str, max_wait_s: float | None) -> dict[str, Any]:
+        pc = self.cfg.pipeline
         await asyncio.to_thread(gitops.check_denied, root, [*allowed, *ctx_paths], pc.deny_list())
         await asyncio.to_thread(gitops.check_links, root, allowed, ctx_paths)
         await asyncio.to_thread(gitops.check_preconditions, root, allowed, pc.protected_branches)
@@ -249,14 +266,16 @@ class Pipeline:
         # largest file any candidate group accepts; each call is then narrowed to the groups that fit
         read_cap = max(self.cfg.group_max_file_bytes(m) for m in draft_models)
 
+        before: dict[str, bytes | None] = {}    # the targets as read, compared again before writing
+
         def load() -> tuple[dict[str, str | None], dict[str, str], dict[str, gitops.TextFormat]]:
             origs: dict[str, str | None] = {}
             fmts: dict[str, gitops.TextFormat] = {}
             for p in allowed:
-                got = gitops.read_file(root, p, read_cap)
-                origs[p] = None if got is None else got[0]
-                if got is not None:
-                    fmts[p] = got[1]
+                before[p] = data = gitops.read_bytes(root, p, read_cap)
+                origs[p] = None
+                if data is not None:
+                    origs[p], fmts[p] = gitops.decode_text(data, p)
             ctx: dict[str, str] = {}
             for p in ctx_paths:
                 t = gitops.read_text(root, p, read_cap)
@@ -330,7 +349,7 @@ class Pipeline:
                     job.successful_draft = stat
                     job.model = model
                     return await self._finish(job, root, job_id, mode, allowed, draft.summary, changes,
-                                              warnings, issues, extra, formats)
+                                              warnings, issues, extra, formats, before)
                 raise _Stop("failed", f"no valid draft after {pc.max_rounds} rounds: " + "; ".join((errors or [])[:3]), False)
 
         except LeaseBusy as lb:
@@ -358,12 +377,15 @@ class Pipeline:
     async def _finish(self, job: _Job, root: Path, job_id: str, mode: str, allowed: list[str], summary: str,
                       changes: dict[str, tuple[str | None, str]], warnings: list, issues: list[dict],
                       extra: list[tuple[str, str]],
-                      formats: dict[str, gitops.TextFormat]) -> dict[str, Any]:
+                      formats: dict[str, gitops.TextFormat], before: dict[str, bytes | None]) -> dict[str, Any]:
         pc = self.cfg.pipeline
         flags = compute_flags(changes, warnings, issues, pc, extra)
         job.flags, job.files = len(flags), len(changes)
         patch_path = None
         if changes:
+            await asyncio.to_thread(gitops.check_unchanged, root, before)
+            # the branch or the state of the files in git may have changed too
+            await asyncio.to_thread(gitops.check_preconditions, root, allowed, pc.protected_branches)
             if mode == "patch":
                 # the patch must match the bytes on disk (CRLF, BOM), or `git apply` rejects it
                 def raw(p: str, t: str | None) -> str | None:
@@ -371,7 +393,8 @@ class Pipeline:
                 text = "".join(file_patch(p, raw(p, o), raw(p, n)) for p, (o, n) in changes.items())
                 patch_path = await asyncio.to_thread(gitops.write_patch, root, job_id, text)
             else:
-                await asyncio.to_thread(gitops.apply_write, root, {p: n for p, (_o, n) in changes.items()}, allowed, formats)
+                await asyncio.to_thread(gitops.apply_write, root, {p: n for p, (_o, n) in changes.items()}, allowed,
+                                        formats, before)
             diffstat = gitops.diffstat(changes)
         else:
             diffstat = "no changes"

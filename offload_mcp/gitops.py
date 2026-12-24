@@ -4,6 +4,8 @@ from __future__ import annotations
 import fnmatch
 import os
 import re
+import secrets
+import stat
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -192,8 +194,8 @@ def encode_text(text: str, fmt: TextFormat) -> bytes:
     return render_text(text, fmt).encode("utf-8")
 
 
-def read_file(root: Path, rel: str, max_bytes: int) -> tuple[str, TextFormat] | None:
-    """(LF-normalized text, format) of a repo file, or None if it does not exist."""
+def read_bytes(root: Path, rel: str, max_bytes: int) -> bytes | None:
+    """The bytes of a repo file, or None if it does not exist."""
     p = safe_path(root, rel)
     if not p.exists():
         return None
@@ -202,13 +204,13 @@ def read_file(root: Path, rel: str, max_bytes: int) -> tuple[str, TextFormat] | 
     size = p.stat().st_size
     if size > max_bytes:
         raise GitOpsError(f"file too large: {rel} ({size} bytes > {max_bytes})")
-    return decode_text(p.read_bytes(), rel)
+    return p.read_bytes()
 
 
 def read_text(root: Path, rel: str, max_bytes: int) -> str | None:
     """LF-normalized UTF-8 text of a repo file, or None if it does not exist."""
-    r = read_file(root, rel, max_bytes)
-    return None if r is None else r[0]
+    data = read_bytes(root, rel, max_bytes)
+    return None if data is None else decode_text(data, rel)[0]
 
 
 def ignored(root: Path, rels: list[str]) -> list[str]:
@@ -274,24 +276,84 @@ def _ensure_excluded(root: Path) -> None:
         pass
 
 
+class ChangedError(GitOpsError):
+    """A target is no longer what the job read at its start."""
+
+
+def check_unchanged(root: Path, before: dict[str, bytes | None]) -> None:
+    """Every target still has the bytes that were read (None: it did not exist)."""
+    changed = []
+    for rel, data in before.items():
+        p = safe_path(root, rel, write=True)
+        try:
+            same = p.read_bytes() == data
+        except FileNotFoundError:
+            same = data is None
+        except OSError:
+            same = False
+        if not same:
+            changed.append(rel)
+    if changed:
+        raise ChangedError("changed on disk while the job was running, so nothing was written: " + ", ".join(changed[:5]))
+
+
+def _stage(full: Path, data: bytes) -> Path:
+    """Write `data` next to `full`, with its permissions, ready to be renamed over it."""
+    tmp = full.with_name(f".{full.name[:100]}.offload-{secrets.token_hex(4)}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o666)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        if full.exists():
+            os.chmod(tmp, stat.S_IMODE(full.stat().st_mode))
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    return tmp
+
+
 def apply_write(root: Path, files: dict[str, str], allowed: list[str],
-                formats: dict[str, TextFormat] | None = None) -> None:
-    """Write LF `files` to the tree, restoring each existing file's line ends, BOM and final newline."""
-    for rel, text in files.items():
-        full = safe_path(root, rel, allowed, write=True)
-        full.parent.mkdir(parents=True, exist_ok=True)
-        full = safe_path(root, rel, allowed, write=True)   # re-check after mkdir
-        full.write_bytes(encode_text(text, (formats or {}).get(rel, TextFormat())))
+                formats: dict[str, TextFormat] | None = None, before: dict[str, bytes | None] | None = None) -> None:
+    """Write LF `files` to the tree, restoring each existing file's line ends, BOM and final newline.
+
+    All or nothing: every file is first written next to its target, then `before` (what the job read)
+    is compared with the disk, then each file is renamed into place. A rename that fails puts back
+    the ones before it."""
+    staged: list[tuple[Path, Path, bytes | None]] = []    # temporary file, target, old bytes
+    done: list[tuple[Path, bytes | None]] = []
+    try:
+        for rel, text in files.items():
+            full = safe_path(root, rel, allowed, write=True)
+            full.parent.mkdir(parents=True, exist_ok=True)
+            full = safe_path(root, rel, allowed, write=True)   # re-check after mkdir
+            old = full.read_bytes() if full.exists() else None
+            staged.append((_stage(full, encode_text(text, (formats or {}).get(rel, TextFormat()))), full, old))
+        check_unchanged(root, before or {})
+        for tmp, full, old in staged:
+            os.replace(tmp, full)
+            done.append((full, old))
+    except BaseException as e:
+        for full, old in done:
+            if old is None:
+                full.unlink(missing_ok=True)
+            else:
+                os.replace(_stage(full, old), full)
+        if isinstance(e, OSError):
+            raise GitOpsError(f"could not write the result, nothing was changed: {type(e).__name__}: {e.strerror}") from e
+        raise
+    finally:
+        for tmp, _full, _old in staged:
+            tmp.unlink(missing_ok=True)
 
 
 def write_patch(root: Path, job_id: str, patch_text: str) -> str:
     validate_job_id(job_id)
-    d = safe_path(root, PATCH_DIR)
-    d.mkdir(parents=True, exist_ok=True)
+    rel = f"{PATCH_DIR}/{job_id}.patch"
+    out = safe_path(root, rel, write=True)
+    out.parent.mkdir(parents=True, exist_ok=True)
     _ensure_excluded(root)
-    out = safe_path(root, f"{PATCH_DIR}/{job_id}.patch", write=True)
-    out.write_bytes(patch_text.encode("utf-8"))   # bytes: no platform newline translation
-    return f"{PATCH_DIR}/{job_id}.patch"
+    os.replace(_stage(out, patch_text.encode("utf-8")), out)   # bytes: no platform newline translation
+    return rel
 
 
 def _stat_line(path: str, add: int, dele: int) -> str:
