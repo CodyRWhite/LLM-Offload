@@ -273,7 +273,7 @@ class Pipeline:
         pc = self.cfg.pipeline
         await asyncio.to_thread(gitops.check_denied, root, [*allowed, *ctx_paths], pc.deny_list())
         await asyncio.to_thread(gitops.check_links, root, allowed, ctx_paths)
-        await asyncio.to_thread(gitops.check_preconditions, root, allowed, pc.protected_branches)
+        await asyncio.to_thread(gitops.check_preconditions, root, allowed, pc.protected_branches, mode == "write")
         if not pc.allow_ignored_context:
             await asyncio.to_thread(gitops.check_context_not_ignored, root, ctx_paths)
 
@@ -422,7 +422,7 @@ class Pipeline:
         if changes:
             await asyncio.to_thread(gitops.check_unchanged, root, before)
             # the branch or the state of the files in git may have changed too
-            await asyncio.to_thread(gitops.check_preconditions, root, allowed, pc.protected_branches)
+            await asyncio.to_thread(gitops.check_preconditions, root, allowed, pc.protected_branches, mode == "write")
             if mode == "patch":
                 # the patch must match the bytes on disk (CRLF, BOM), or `git apply` rejects it
                 def raw(p: str, t: str | None) -> str | None:

@@ -111,3 +111,46 @@ def test_permissions_are_kept(repo, tmp_path):
     cfg, p = build(tmp_path, gw)
     assert go(p, repo)["status"] == "done"
     assert f.stat().st_mode & 0o777 == 0o755 and "new sentence" in f.read_text()
+
+
+def test_a_read_only_target_is_refused_in_write_mode_and_left_alone(repo, tmp_path):
+    f = repo / "docs" / "a.md"
+    f.chmod(0o444)
+    gw = FakeGateway()
+    cfg, p = build(tmp_path, gw)
+    res = go(p, repo)
+    assert res["status"] == "failed" and res["retryable"] is False and "read-only" in res["reason"], res
+    assert gw.chat_calls == [] and f.read_text() == ORIG and f.stat().st_mode & 0o777 == 0o444
+
+
+def test_a_read_only_target_can_still_get_a_patch(repo, tmp_path):
+    (repo / "docs" / "a.md").chmod(0o444)
+    gw = FakeGateway()
+    gw.responses = [GOOD, "[]"]
+    cfg, p = build(tmp_path, gw)
+    res = go(p, repo, mode="patch")
+    assert res["status"] == "done" and (repo / "docs" / "a.md").read_text() == ORIG
+
+
+def test_a_target_with_another_hard_link_is_refused(repo, tmp_path):
+    os.link(repo / "docs" / "a.md", repo / "docs" / "link.md")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "link")
+    gw = FakeGateway()
+    cfg, p = build(tmp_path, gw)
+    res = go(p, repo)
+    assert res["status"] == "failed" and "hard link" in res["reason"] and gw.chat_calls == []
+    assert (repo / "docs" / "link.md").read_text() == ORIG
+
+
+def test_extended_attributes_stay_with_the_file(repo, tmp_path):
+    f = repo / "docs" / "a.md"
+    try:
+        os.setxattr(f, "user.note", b"keep")
+    except (AttributeError, OSError):
+        pytest.skip("no user extended attributes here")
+    gw = FakeGateway()
+    gw.responses = [GOOD, "[]"]
+    cfg, p = build(tmp_path, gw)
+    assert go(p, repo)["status"] == "done"
+    assert "new sentence" in f.read_text() and os.getxattr(f, "user.note") == b"keep"

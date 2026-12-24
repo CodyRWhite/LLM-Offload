@@ -257,9 +257,29 @@ def check_context_not_ignored(root: Path, context: list[str]) -> None:
                           + " (pipeline.allow_ignored_context allows them)")
 
 
-def check_preconditions(root: Path, paths: list[str], protected: list[str]) -> str:
+def check_replaceable(root: Path, paths: list[str]) -> None:
+    """Targets that are written (replaced by a new file, see apply_write) must be ordinary: a file with
+    no write permission is the one protection a user can put on a single file, and a file with other
+    hard links would be cut off from them."""
+    for rel in paths:
+        full = safe_path(root, rel, write=True)
+        try:
+            st = full.stat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            raise GitOpsError(f"target is not a regular file: {rel}")
+        if not os.access(full, os.W_OK) or not st.st_mode & 0o222:
+            raise GitOpsError(f"target is read-only, so it is not replaced (make it writable if it may be): {rel}")
+        if st.st_nlink > 1:
+            raise GitOpsError(f"target has {st.st_nlink - 1} other hard link(s), which a replacement would cut "
+                              f"off from it: {rel}")
+
+
+def check_preconditions(root: Path, paths: list[str], protected: list[str], write: bool = False) -> str:
     """Branch is not protected, and git has a copy of every target as it is now: no uncommitted
-    changes, not ignored, not hidden from `git status`. Returns the branch."""
+    changes, not ignored, not hidden from `git status`. With `write`, the targets can be replaced.
+    Returns the branch."""
     branch = current_branch(root)
     if branch == "HEAD":
         raise GitOpsError("detached HEAD: check out a feature branch first")
@@ -267,6 +287,8 @@ def check_preconditions(root: Path, paths: list[str], protected: list[str]) -> s
         raise GitOpsError(f"refusing to run on protected branch '{branch}'")
     for rel in paths:
         safe_path(root, rel, write=True)
+    if write:
+        check_replaceable(root, paths)
     hits = ignored(root, paths)
     if hits:
         raise GitOpsError("target paths are git-ignored, so git has no copy to go back to: " + ", ".join(hits[:5]))
@@ -321,6 +343,19 @@ def check_unchanged(root: Path, before: dict[str, bytes | None]) -> None:
         raise ChangedError("changed on disk while the job was running, so nothing was written: " + ", ".join(changed[:5]))
 
 
+def _copy_xattrs(src: Path, dst: Path) -> None:
+    """Extended attributes (user.*, ACLs, labels that can be set) go with the file; where the platform has
+    none, or one cannot be set, the file simply goes without it."""
+    try:
+        for name in os.listxattr(src):
+            try:
+                os.setxattr(dst, name, os.getxattr(src, name))
+            except OSError:
+                pass
+    except (AttributeError, OSError):
+        pass
+
+
 def _stage(full: Path, data: bytes) -> Path:
     """Write `data` next to `full`, with its permissions, ready to be renamed over it."""
     tmp = full.with_name(f".{full.name[:100]}.offload-{secrets.token_hex(4)}")
@@ -330,6 +365,7 @@ def _stage(full: Path, data: bytes) -> Path:
             fh.write(data)
         if full.exists():
             os.chmod(tmp, stat.S_IMODE(full.stat().st_mode))
+            _copy_xattrs(full, tmp)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
