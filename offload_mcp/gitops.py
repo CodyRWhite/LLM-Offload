@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import fnmatch
 import os
-import posixpath
 import re
 import subprocess
 from dataclasses import dataclass
@@ -11,6 +10,7 @@ from pathlib import Path
 
 from .config import DENY_EXEMPT_SUFFIXES
 from .flags import build_hunks, count_changes
+from .paths import PathError, canonical_path
 
 JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 PATCH_DIR = ".offload/patches"
@@ -24,8 +24,10 @@ class GitOpsError(Exception):
 
 def _git(root: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
     # Decode as UTF-8 whatever the locale (a Windows code page would garble or reject file names),
-    # and ask git not to octal-escape non-ASCII names.
-    r = subprocess.run(["git", "-C", str(root), "-c", "core.quotepath=false", *args], capture_output=True,
+    # and ask git not to octal-escape non-ASCII names. File names are literal, not patterns: 'a[1].md'
+    # as a pattern would match 'a1.md' and miss the file's own changes.
+    r = subprocess.run(["git", "--literal-pathspecs", "-C", str(root), "-c", "core.quotepath=false", *args],
+                       capture_output=True,
                        text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL, timeout=30)
     if check and r.returncode != 0:
         raise GitOpsError(f"git {' '.join(args[:2])} failed: {r.stderr.strip()[:200]}")
@@ -58,19 +60,21 @@ def current_branch(root: Path) -> str:
     return r.stdout.strip()
 
 
+def _in_git_dir(rel: str) -> bool:
+    """True if any part of `rel` is a .git, also spelled the way Windows or macOS would accept it."""
+    return any(part.casefold().rstrip(". ") in (".git", "git~1") for part in rel.split("/"))
+
+
 def safe_path(root: Path, rel: str, allowed: set[str] | list[str] | None = None) -> Path:
-    """Resolve `rel` inside `root`. Rejects absolute paths, '..' escapes, symlink escapes,
-    .git internals, and (when `allowed` is given) anything not listed."""
-    if not rel or "\x00" in rel:
-        raise GitOpsError(f"invalid path: {rel!r}")
-    norm = posixpath.normpath(rel.replace("\\", "/"))
-    if posixpath.isabs(norm) or re.match(r"^[A-Za-z]:", norm):
-        raise GitOpsError(f"absolute path not allowed: {rel}")
-    if norm == ".." or norm.startswith("../"):
-        raise GitOpsError(f"path escapes repo: {rel}")
-    if norm == ".git" or norm.startswith(".git/"):
+    """Resolve `rel` inside `root`. Rejects odd spellings, absolute paths, '..' escapes, symlink
+    escapes, .git internals, and (when `allowed` is given) anything not listed."""
+    try:
+        norm = canonical_path(rel)
+    except PathError as e:
+        raise GitOpsError(e.reason) from None
+    if _in_git_dir(norm):
         raise GitOpsError(f"path inside .git not allowed: {rel}")
-    if allowed is not None and norm not in {posixpath.normpath(a) for a in allowed}:
+    if allowed is not None and norm not in {canonical_path(a) for a in allowed}:
         raise GitOpsError(f"path not in allowed paths: {rel}")
     full = (root / norm).resolve()   # follows symlinks for every existing component
     if full != root and root not in full.parents:
@@ -80,12 +84,12 @@ def safe_path(root: Path, rel: str, allowed: set[str] | list[str] | None = None)
 
 def _deny_match(rel: str, patterns: list[str]) -> str | None:
     """First pattern that matches `rel` (a normalized relative posix path), else None."""
-    parts = [x for x in rel.lower().split("/") if x and x != "."]
+    parts = [x for x in rel.casefold().split("/") if x and x != "."]
     if not parts or parts[-1].endswith(DENY_EXEMPT_SUFFIXES):
         return None
     prefixes = ["/".join(parts[:i]) for i in range(1, len(parts) + 1)]
     for pat in patterns:
-        pl = pat.lower().strip().strip("/")
+        pl = pat.casefold().strip().strip("/")
         if not pl:
             continue
         if "/" in pl:
@@ -101,7 +105,10 @@ def check_denied(root: Path, rels: list[str], patterns: list[str]) -> None:
     following symlinks, so an innocent-looking link to `.env` is caught. Reports every offender."""
     hits: list[str] = []
     for rel in rels:
-        norm = posixpath.normpath(rel.replace("\\", "/"))
+        try:
+            norm = canonical_path(rel)
+        except PathError as e:
+            raise GitOpsError(e.reason) from None
         hit = _deny_match(norm, patterns)
         via = ""
         if hit is None:

@@ -18,10 +18,11 @@ from .config import Config
 from .flags import compute_flags, file_patch
 from .lease import LeaseBusy, LeaseClient
 from .parse import parse_draft, parse_issues
+from .paths import PathError, canonical_path
 from .prompts import build_critic_messages, build_draft_messages, issues_to_errors
 from .router import NoCapacityError, Router
 from .telemetry import CallStat, Telemetry, build_record
-from .validate import norm_path, validate
+from .validate import validate
 
 log = logging.getLogger("offload.pipeline")
 
@@ -97,7 +98,7 @@ class Pipeline:
                                          mode, max_wait_s)
         except _Stop as s:
             result = self._stopped(job, job_id, s)
-        except gitops.GitOpsError as e:
+        except (gitops.GitOpsError, PathError) as e:
             result = self._stopped(job, job_id, _Stop("failed", e.reason, False))
         except Exception as e:   # never let one job take the server down
             log.exception("job %s crashed", job_id)
@@ -234,8 +235,8 @@ class Pipeline:
             raise _Stop("failed", "paths is empty", False)
         gitops.validate_job_id(job_id)
         root: Path = await asyncio.to_thread(gitops.resolve_repo, repo)
-        allowed = list(dict.fromkeys(norm_path(p) for p in paths))
-        ctx_paths = [p for p in dict.fromkeys(norm_path(p) for p in context_paths) if p not in allowed]
+        allowed = list(dict.fromkeys(canonical_path(p) for p in paths))
+        ctx_paths = [p for p in dict.fromkeys(canonical_path(p) for p in context_paths) if p not in allowed]
         await asyncio.to_thread(gitops.check_denied, root, [*allowed, *ctx_paths], pc.deny_list())
         await asyncio.to_thread(gitops.check_preconditions, root, allowed, pc.protected_branches)
 
