@@ -77,7 +77,8 @@ def build_record(*, job_id: str, task: str, route: str, fallback_model: str | No
                  calls: list[CallStat], rounds: int, successful_draft: CallStat | None,
                  cf: CounterfactualCfg, prices: dict[str, dict[str, float | None]],
                  flags: int, files: int, args_chars: int, result_chars: int,
-                 critic: str | None = None, budget: str | None = None, ts: datetime | None = None) -> dict[str, Any]:
+                 critic: str | None = None, budget: str | None = None, ts: datetime | None = None,
+                 effort: str | None = None) -> dict[str, Any]:
     """Dollar fields are a convenience estimate. The authoritative cost calculation is the
     orchestrator's nightly job, from these records plus LiteLLM spend logs joined on job_id."""
     by_stage: dict[str, dict[str, int | None]] = {"draft": {"in": 0, "out": 0}, "critic": {"in": 0, "out": 0}}
@@ -124,7 +125,7 @@ def build_record(*, job_id: str, task: str, route: str, fallback_model: str | No
     savings_tokens = (None if cf_in is None or cf_out is None
                       else (cf_in + cf_out + cf_cr + cf_cw) - (oh_in + oh_out))
     ts = ts or datetime.now(timezone.utc)
-    return {
+    rec = {
         "schema": SCHEMA, "job_id": job_id, "ts": ts.strftime("%Y-%m-%dT%H:%M:%SZ"), "task": task,
         "route": route, "fallback_model": fallback_model, "node": node, "nodes": nodes, "model": model,
         "litellm_call_ids": [c.call_id for c in calls if c.call_id],
@@ -141,6 +142,9 @@ def build_record(*, job_id: str, task: str, route: str, fallback_model: str | No
         "est_savings_tokens": savings_tokens,
         "flags": flags, "files": files, "critic": critic, "budget": budget,
     }
+    if effort:       # only with router.effort: records of older configs keep their exact keys
+        rec["effort"] = effort
+    return rec
 
 
 def clean_label(value: object, what: str) -> str | None:

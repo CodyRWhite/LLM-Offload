@@ -103,8 +103,10 @@ class Router:
     def end_call(self, model: str) -> None:
         self.inflight_by_group[model] = max(0, self.group_inflight(model) - 1)
 
-    def fit(self, models: list[str], need_tokens: float, max_file_bytes: int = 0) -> list[str]:
-        """The groups whose context window and file-size limit can take this job, in routing order."""
+    def fit(self, models: list[str], need_tokens: float, max_file_bytes: int = 0,
+            keep_order: bool = False) -> list[str]:
+        """The groups whose context window and file-size limit can take this job, in routing order.
+        `keep_order`: an effort list's own order wins over route: smallest_fit."""
         out = []
         for m in models:
             g = self.cfg.group(m)
@@ -113,7 +115,7 @@ class Router:
             if max_file_bytes and max_file_bytes > self.cfg.group_max_file_bytes(m):
                 continue
             out.append(m)
-        if self.cfg.router.route == "smallest_fit":
+        if self.cfg.router.route == "smallest_fit" and not keep_order:
             out.sort(key=lambda m: (self.cfg.group(m).context_tokens if self.cfg.group(m) and
                                     self.cfg.group(m).context_tokens else float("inf")))
         return out
@@ -271,4 +273,5 @@ class Router:
             "slots": self.slots,
             "cooldown_s": round(self.cooldown_remaining(), 1),
             "models": models,
+            **({"effort": self.cfg.router.effort} if self.cfg.router.effort is not None else {}),
         }

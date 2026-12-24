@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 ENV_CONFIG = "OFFLOAD_CONFIG"
 DEFAULT_CONFIG_PATH = "config/offload.yaml"
@@ -109,6 +110,26 @@ class RouterCfg(BaseModel):
     route: Literal["list", "smallest_fit"] = "list"
     chars_per_token: float = 3.5       # to estimate prompt/output size from text
     context_reserve_tokens: int = 1500 # headroom for the system prompt and a model's thinking
+    # Effort routing (optional, off when None): a job's fallback_model label (haiku, sonnet, opus, or a
+    # full model ID with exactly one of them as a whole word part) picks the draft groups, best first.
+    # The list replaces models.draft.<task> for that job and its order wins over `route`; an empty list
+    # means "never local for this effort". A label with no entry uses the task's normal list.
+    effort: dict[str, list[str]] | None = None
+
+    @field_validator("effort")
+    @classmethod
+    def _effort_labels(cls, v: dict[str, list[str]] | None) -> dict[str, list[str]] | None:
+        if v is None:
+            return None
+        out: dict[str, list[str]] = {}
+        for label, groups in v.items():
+            key = str(label).strip().lower()
+            if not key or key in out:
+                raise ValueError(f"router.effort: empty or repeated label {label!r}")
+            if any(not isinstance(g, str) or not g.strip() for g in groups):
+                raise ValueError(f"router.effort.{label}: group names must be non-empty strings")
+            out[key] = list(dict.fromkeys(g.strip() for g in groups))
+        return out
 
 
 class PipelineCfg(BaseModel):
@@ -186,8 +207,32 @@ class Config(BaseModel):
     # Filled by load_config: directory of the config file (for relative paths).
     base_dir: Path = Field(default_factory=Path.cwd, exclude=True)
 
+    @model_validator(mode="after")
+    def _effort_groups_exist(self) -> "Config":
+        """With a `groups:` block the pool is described, so an effort entry naming another group is a typo
+        (it would fail every job at the gateway). Without one, any name is accepted, as in models.*."""
+        if self.router.effort and self.groups:
+            for label, names in self.router.effort.items():
+                unknown = [n for n in names if n not in self.groups]
+                if unknown:
+                    raise ValueError(f"router.effort.{label}: not in groups: {', '.join(unknown)}")
+        return self
+
     def group(self, name: str) -> GroupCfg | None:
         return self.groups.get(name)
+
+    def effort_label(self, fallback_model: str | None) -> str | None:
+        """The router.effort key that a fallback_model names, else None. The plain label, or a full
+        model ID such as claude-haiku-x-y that holds exactly one of the labels as a whole word part
+        (split at anything that is not a letter or digit). Two labels, or none: None."""
+        eff = self.router.effort
+        if not eff or not fallback_model:
+            return None
+        v = fallback_model.strip().lower()
+        if v in eff:
+            return v
+        hits = {w for w in re.split(r"[^a-z0-9]+", v) if w in eff}
+        return hits.pop() if len(hits) == 1 else None
 
     def group_max_file_bytes(self, name: str) -> int:
         g = self.groups.get(name)
