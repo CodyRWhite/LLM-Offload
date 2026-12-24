@@ -71,3 +71,20 @@ def test_a_think_tag_in_a_body_after_a_summary_line_is_content():
 def test_reasoning_that_mentions_an_open_marker_is_still_removed():
     d = parse_draft("I start with\n<<<FILE a.md>>>\nand so on.\n</think>\n<<<FILE a.md>>>\nx\n<<<END>>>\n")
     assert d.errors == [] and d.files == {"a.md": "x\n"}
+
+
+def test_one_end_line_inside_the_body_and_no_closing_end_is_an_error():
+    """The file would be cut at the inner END and the rest dropped as prose."""
+    reply = ("<<<FILE docs/format.md>>>\n# Format\n\nEach file ends with a line:\n\n<<<END>>>\n\n"
+             "Then comes one summary line.\nSUMMARY: documented the format\n")
+    d = parse_draft(reply)
+    assert d.errors and "outside the FILE blocks" in d.errors[0]
+
+
+def test_prose_around_the_blocks_is_an_error_but_a_fence_and_the_summary_are_not():
+    block = "<<<FILE a.md>>>\nx\n<<<END>>>\n"
+    assert parse_draft("Here you go:\n" + block + "SUMMARY: s\n").errors
+    assert parse_draft(block + "SUMMARY: s\nI hope this helps.\n").errors
+    assert parse_draft("```\n" + block + "SUMMARY: s\n```\n").errors == []
+    assert parse_draft("\n\n" + block + "\nSUMMARY: s\n\n").errors == []
+    assert parse_draft("<think>hmm\n</think>\n" + block + "SUMMARY: s\n").errors == []

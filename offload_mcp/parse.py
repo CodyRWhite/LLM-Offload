@@ -88,6 +88,12 @@ def parse_draft(text: str) -> Draft:
         # the block was closed at the first one, so the rest of that file would be lost
         d.errors.append("a line <<<END>>> inside a file body, or one too many: write <<<END>>> once per file, at its end")
     outside = _BLOCK.sub("", text)
+    stray = [ln for ln in outside.splitlines()
+             if ln.strip() and not _SUMMARY.match(ln) and not ln.strip().startswith("```")]
+    if matches and not d.errors and stray:
+        # An END line inside a file body closes the block early and leaves the rest of the body here.
+        d.errors.append("text outside the FILE blocks (after <<<END>>>?): output nothing but FILE blocks and one "
+                        "SUMMARY line; a line <<<END>>> must not appear inside a file")
     sm = _SUMMARY.search(outside)
     if sm:
         d.summary = sm.group(1).strip()
