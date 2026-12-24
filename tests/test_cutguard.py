@@ -55,6 +55,27 @@ def test_estimate_is_conservative_for_dense_and_non_english_text():
     assert estimate_tokens(cjk, plain) < len(cjk) / 3
 
 
+@pytest.mark.parametrize("name,text,true_tokens", [
+    ("digits", "1234567890" * 4000, 40000),                                        # one token per digit (Qwen3 tokenizer)
+    ("csv", "\n".join(",".join("%.3f" % (i * 7.919 % 1000) for i in range(j, j + 8)) for j in range(0, 4800, 8)), None),
+    ("hex", "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08" * 600, 35000),
+    ("uuids", "\n".join("123e4567-e89b-12d3-a456-%012d" % i for i in range(1100)), 35000),
+])
+def test_dense_numeric_text_is_not_under_estimated(name, text, true_tokens):
+    # measured with the published Qwen3 tokenizer.json: about 1 token per character for digits and CSV,
+    # 0.88 for hex and UUIDs. The estimate must not fall below 0.9 of that.
+    chars_per_token = {"digits": 1.0, "csv": 1.0, "hex": 0.88, "uuids": 0.88}[name]
+    assert estimate_tokens(text, RC) >= 0.9 * len(text) * chars_per_token
+    assert estimate_tokens(text, RouterCfg(dense_estimate=False)) < 0.4 * len(text)      # what the old one said
+
+
+def test_ordinary_code_and_identifiers_are_not_inflated_by_the_dense_rules():
+    code = "def long_function_name_with_underscores(self, some_argument_value):\n    return self.value + 1\n" * 50
+    path = "src/offload_mcp/very_long_directory_name/another_long_module_name.py " * 50
+    for t in (code, path):
+        assert estimate_tokens(t, RC) < 0.5 * len(t)          # about 2.4 to 3.2 characters per token, never 1
+
+
 def test_old_estimate_is_still_available_and_exact():
     assert estimate_tokens("a" * 350, RouterCfg(dense_estimate=False)) == pytest.approx(100)
 
@@ -77,6 +98,19 @@ def test_cut_reason_rules():
     kw["context_tokens"] = None
     assert cut_reason(prompt_tokens=15653, completion_tokens=800, **kw) is None               # no limit: only rule 1 applies
     assert cut_reason(prompt_tokens=10, completion_tokens=800, **kw)
+
+
+def test_the_same_cached_number_under_two_names_counts_once():
+    u = {"prompt_tokens": 50, "prompt_tokens_details": {"cached_tokens": 1000}, "cache_read_input_tokens": 1000}
+    assert cached_extra(u) == 1000                    # not 2000
+    assert cached_extra({**u, "prompt_eval_cached_count": 1000}) == 1000
+
+
+def test_cache_creation_is_added_only_when_it_cannot_be_inside_the_prompt_count():
+    assert cached_extra({"prompt_tokens": 1500, "cache_creation_input_tokens": 1200}) == 0      # may be inside: not added
+    assert cached_extra({"prompt_tokens": 50, "cache_creation_input_tokens": 1200}) == 1200     # larger: kept apart
+    assert cached_extra({"prompt_tokens": 1500, "cache_read_input_tokens": 100,
+                         "cache_creation_input_tokens": 1200}) == 0
 
 
 def test_cached_tokens_reported_apart_are_added_but_those_inside_are_not_counted_twice():
@@ -261,6 +295,23 @@ def test_non_english_file_is_checked_with_the_conservative_estimate(repo, tmp_pa
                    groups={"a": {"context_tokens": 4000}, "b": {"context_tokens": 4000}})
     go(p2, repo, job_id="docs-2")
     assert len(gw2.chat_calls) >= 1
+
+
+def test_a_digits_heavy_file_is_refused_before_it_is_sent(repo, tmp_path):
+    # 5,000 digits are about 5,000 tokens, and the model must write them again: 10,000 in all; the plain estimate says 2,900 and sends it into a window of 7,000
+    nums = "\n".join("".join(str((i * j) % 10) for j in range(1, 51)) for i in range(100)) + "\n"
+    (repo / "docs" / "a.md").write_text(nums)
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "numbers")
+    groups = {"a": {"context_tokens": 7000}, "b": {"context_tokens": 7000}}
+    gw = FakeGateway()
+    cfg, p = pool(tmp_path, gw, groups=groups)
+    res = go(p, repo)
+    assert res["status"] == "failed" and "too large" in res["reason"] and gw.chat_calls == []
+    gw2 = FakeGateway()
+    cfg, p2 = pool(tmp_path, gw2, groups=groups, router={"dense_estimate": False})
+    go(p2, repo, job_id="docs-2")
+    assert gw2.chat_calls                                  # the old estimate sent it
 
 
 def test_missing_context_tokens_warns_once_at_start_and_shows_in_status(tmp_path, caplog):
