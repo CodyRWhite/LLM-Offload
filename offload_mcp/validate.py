@@ -113,6 +113,7 @@ def _check_syntax(path: str, text: str, cfg: PipelineCfg) -> str | None:
                     fh.write(text)
                 try:
                     r = subprocess.run([bash, "-n", f], capture_output=True, text=True,
+                                       encoding="utf-8", errors="replace",
                                        timeout=cfg.help_timeout_s, stdin=subprocess.DEVNULL)
                 except subprocess.TimeoutExpired:
                     return f"{path}: bash -n timed out"
@@ -163,6 +164,7 @@ class _HelpCache:
             if exe:
                 try:
                     r = subprocess.run([exe, "--help"], capture_output=True, text=True,
+                                       encoding="utf-8", errors="replace",
                                        timeout=self.cfg.help_timeout_s, stdin=subprocess.DEVNULL)
                     out = (r.stdout or "") + (r.stderr or "")
                 except (subprocess.TimeoutExpired, OSError):

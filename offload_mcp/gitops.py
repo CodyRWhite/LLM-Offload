@@ -23,8 +23,10 @@ class GitOpsError(Exception):
 
 
 def _git(root: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-    r = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True,
-                       stdin=subprocess.DEVNULL, timeout=30)
+    # Decode as UTF-8 whatever the locale (a Windows code page would garble or reject file names),
+    # and ask git not to octal-escape non-ASCII names.
+    r = subprocess.run(["git", "-C", str(root), "-c", "core.quotepath=false", *args], capture_output=True,
+                       text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL, timeout=30)
     if check and r.returncode != 0:
         raise GitOpsError(f"git {' '.join(args[:2])} failed: {r.stderr.strip()[:200]}")
     return r
@@ -229,7 +231,7 @@ def write_patch(root: Path, job_id: str, patch_text: str) -> str:
     d.mkdir(parents=True, exist_ok=True)
     _ensure_excluded(root)
     out = safe_path(root, f"{PATCH_DIR}/{job_id}.patch")
-    out.write_text(patch_text, encoding="utf-8")
+    out.write_bytes(patch_text.encode("utf-8"))   # bytes: no platform newline translation
     return f"{PATCH_DIR}/{job_id}.patch"
 
 
