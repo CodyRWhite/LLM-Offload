@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 600" width="960" height="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-labelledby="t d">
   <title id="t">llm-offload architecture</title>
-  <desc id="d">The Claude orchestrator calls offload-mcp over stdio. offload-mcp calls a LiteLLM gateway, which load-balances three Ollama nodes. Open WebUI uses the same gateway. When local capacity is busy the orchestrator falls back to a cloud subagent. Telemetry goes to JSONL or a webhook and then analytics.</desc>
+  <desc id="d">The Claude orchestrator calls offload-mcp over stdio. offload-mcp calls a LiteLLM gateway, which sends each job to one of several model servers of different sizes. Open WebUI uses the same gateway. When local capacity is busy the orchestrator falls back to a cloud subagent. Telemetry goes to JSONL or a webhook and then analytics.</desc>
   <style>
     .note { fill: #57606a; font-size: 12px; }
     .ln { stroke: #8b949e; stroke-width: 1.6; fill: none; }
@@ -50,11 +50,11 @@
   <text class="s" x="160" y="335">humans</text>
 
   <rect x="105" y="440" width="190" height="70" rx="8" fill="#2f7d3b"/>
-  <text class="t" x="200" y="470">dgx1</text><text class="s" x="200" y="490">Ollama, Qwen models</text>
+  <text class="t" x="200" y="470">small</text><text class="s" x="200" y="490">Ollama, Qwen models</text>
   <rect x="335" y="440" width="190" height="70" rx="8" fill="#2f7d3b"/>
-  <text class="t" x="430" y="470">dgx2</text><text class="s" x="430" y="490">Ollama, Qwen models</text>
+  <text class="t" x="430" y="470">medium</text><text class="s" x="430" y="490">Ollama, Qwen models</text>
   <rect x="565" y="440" width="190" height="70" rx="8" fill="#2f7d3b"/>
-  <text class="t" x="660" y="470">dgx3</text><text class="s" x="660" y="490">Ollama, Qwen models</text>
+  <text class="t" x="660" y="470">large</text><text class="s" x="660" y="490">Ollama, Qwen models</text>
 
   <rect x="790" y="225" width="150" height="40" rx="8" fill="#a95a08"/>
   <text class="t" x="865" y="250">Telemetry</text>
@@ -70,6 +70,6 @@
   <text class="warn" x="700" y="110">busy or failed:</text>
   <text class="warn" x="700" y="126">cloud subagent</text>
   <text class="warn" x="700" y="142">fallback</text>
-  <text class="note" x="20" y="545">LiteLLM picks the node. offload-mcp never talks to Ollama directly.</text>
+  <text class="note" x="20" y="545">LiteLLM picks the server inside a group. offload-mcp never talks to Ollama directly.</text>
   <text class="note" x="20" y="580">offload-mcp never holds an Anthropic API key and never commits or pushes.</text>
 </svg>

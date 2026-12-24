@@ -1,6 +1,6 @@
 # LLM Offload — Plan & Spec
 
-Goal: cut cloud (Claude) token spend by handing bounded, low-risk work (docs first, simple code edits second) to the internal Qwen models on the DGX cluster, with capacity-aware fallback to cloud and per-job savings telemetry.
+Goal: cut cloud (Claude) token spend by handing bounded, low-risk work (docs first, simple code edits second) to the local Qwen models on a pool of home or lab servers of different sizes, with capacity-aware fallback to cloud and per-job savings telemetry.
 
 ## 1. Architecture
 
@@ -17,61 +17,67 @@ Goal: cut cloud (Claude) token spend by handing bounded, low-risk work (docs fir
                          └──────────────┬────────────────┘
                                         │ OpenAI-compatible API (LAN)
   Open WebUI (humans) ─────────►┌───────▼───────┐
-                                │ LiteLLM       │  least-busy, spend logs (Postgres)
+                                │ LiteLLM       │  one model group per size, spend logs (Postgres)
                                 └──┬─────┬─────┬┘
                              ┌─────▼──┐ ┌▼─────┐ ┌▼───────┐
-                             │ dgx1   │ │ dgx2 │ │ dgx3   │
+                             │ small  │ │medium│ │ large  │
                              │ Ollama │ │Ollama│ │ Ollama │
                              └────────┘ └──────┘ └────────┘
 ```
 
 - **Agents and humans share one front door.** offload-mcp → LiteLLM → nodes, alongside Open WebUI → LiteLLM → nodes. offload-mcp never talks to an Ollama node directly.
-- LiteLLM picks the node (`least-busy`) and returns which one served the call in `x-litellm-model-api-base`. Token counts come from the response `usage` block.
+- LiteLLM picks the server inside a model group and returns which one served the call in `x-litellm-model-api-base`. Token counts come from the response `usage` block.
 - Every agent call carries `x-litellm-end-user-id`, `x-litellm-spend-logs-metadata` (job_id, task, stage, round, fallback_model) and `x-litellm-tags`, so offload work appears in LiteLLM's spend logs next to per-user Open WebUI traffic.
-- offload-mcp can't see node load directly, so it infers it from observed throughput per model and caps itself at `max_agent_slots` per process to leave headroom for people.
+- offload-mcp can't see server load directly, so it infers it from observed throughput per model group and caps itself at `max_agent_slots` per process (and at each group's `concurrency`) to leave headroom for people. An optional lease service (docs/LEASE-API.md) can make the limit shared across sessions.
 - The cloud fallback is done by the **orchestrator** (spawn a Haiku/Sonnet subagent with the same brief), so it runs on the Claude plan. offload-mcp never holds an Anthropic API key, only a LiteLLM virtual key.
 
-## 2. Nodes (all three identical)
+## 2. Servers (a pool of different sizes)
 
-`deploy/ollama.env`:
+The pool has two or three servers of different sizes, described as named groups (`small`, `medium`, `large` in the examples). Each group has its own context size, largest file, concurrency and speed (the `groups:` block in the offload config) and its own model group in LiteLLM. Do not put unequal servers in one least-busy group: the slow one would get as many jobs as the fast one. Set the context size on each server; models return **whole files**, so the prompt plus a full copy must fit, and the server must reject a too-long prompt rather than silently cut it.
+
+`deploy/ollama.env` (an example for one server; tune it per size):
 
 | Var | Value | Why |
 |---|---|---|
-| `OLLAMA_HOST` | `0.0.0.0:11434` | LAN access (firewall to the gateway VM only) |
-| `OLLAMA_MAX_LOADED_MODELS` | `3` | keep all three models resident (128 GB unified) |
+| `OLLAMA_HOST` | `0.0.0.0:11434` | LAN access (firewall to the gateway host only) |
+| `OLLAMA_MAX_LOADED_MODELS` | `3` | models kept resident (a small GPU: `1`) |
 | `OLLAMA_KEEP_ALIVE` | `-1` | never unload |
-| `OLLAMA_NUM_PARALLEL` | `2` | start low; bandwidth-bound box |
+| `OLLAMA_NUM_PARALLEL` | `2` | start low; keep equal to the group's `concurrency` |
 | `OLLAMA_MAX_QUEUE` | `4` | fail fast with 503 instead of queueing deep |
 
 Models: `qwen3-coder-next` (MoE, fast — default for docs and code), `qwen3-coder:30b` (MoE, code fallback), `qwen3:32b` (dense, slow — critic only). Verify exact tags with `ollama list`; they are config, not code.
 
-LiteLLM and Open WebUI run on a small VM off the DGX boxes (avoids CPU/RAM contention with the models). `deploy/litellm.config.yaml` lists every model × node with `routing_strategy: least-busy`, backed by Postgres for spend logs, virtual keys and per-user tracking. See `deploy/README.md`.
+LiteLLM and Open WebUI run on a small host that is not one of the model servers (avoids CPU/RAM contention with the models). `deploy/litellm.config.yaml` lists one model group per server class, backed by Postgres for spend logs, virtual keys and per-user tracking. See `deploy/README.md`.
 
 ## 3. MCP tools
 
 | Tool | Purpose | Returns (kept small — every byte is cloud tokens) |
 |---|---|---|
-| `offload_status()` | cheap capacity check | `gateway_reachable`, `inflight`/`slots`, `cooldown_s`, per model group `tps` and `est_wait_s`; overall `local_available` |
-| `offload_edit(task, brief, paths, repo, fallback_model, context_paths?, mode?, job_id?, max_wait_s?)` | run the pipeline | `status` (`done`\|`busy`\|`failed`), `job_id`, `summary`, `diffstat`, `flagged[]`, `patch_path`, `route`, `fallback_model` |
+| `offload_status()` | cheap capacity check | `gateway_reachable`, `inflight`/`slots`, `cooldown_s`, per model group `tps` (null until known), `est_wait_s` and, for configured groups, `inflight`, `concurrency`, `context_tokens`, `max_file_bytes`; overall `local_available` |
+| `offload_edit(task, brief, paths, repo, fallback_model, context_paths?, mode?, job_id?, max_wait_s?)` | run the pipeline | `status` (`done`\|`busy`\|`failed`), `job_id`, `summary`, `diffstat`, `flagged[]`, `patch_path`, `route`, `fallback_model`, `critic` (`ran`\|`skipped`\|`off`; `skipped` adds `critic_skipped`, `warning` and a summary prefix: read the full diff), `unbudgeted` when the lease service was unreachable |
 | `offload_report(job_id)` | debug only | the full telemetry record |
 
 - `fallback_model` (required): the cloud model you would run this job on yourself (and will, if this returns busy or failed). Used for cost accounting. Validated: non-empty, at most 64 characters, `[A-Za-z0-9._:-]+`; anything else fails the job before any call. Recorded in telemetry, sent in the spend-logs metadata and echoed in the result.
 - `task`: `docs` or `code`. Selects model preference list, validators and flag rules.
 - `paths`: files the model may change (repo-relative). Anything outside is rejected. New files allowed only if listed.
 - `context_paths`: read-only files given to the model as source of truth.
+- Both lists go through a **sensitive-path deny-list** (on by default; `.env*`, key files, `secrets/`, `.ssh/`, credentials and similar; extend with `pipeline.deny_paths`). The server reads files itself, so Claude's own read restrictions do not apply. Symlinks and `..` are resolved before matching, and every refused path is named in the `failed` reason.
+- Line endings, BOM and the final newline of each existing file are kept; models see and return LF text.
 - `mode`: `write` (default — edits written to the working tree, **not committed**) or `patch` (write `.offload/patches/<job_id>.patch`, tree untouched). The orchestrator reviews and commits; offload-mcp never commits or pushes.
-- Precondition: the repo is on a non-`main`, non-`integration` branch and target paths have no uncommitted changes. Otherwise `failed` with the reason.
+- Precondition: the repo is on a branch that is not in `protected_branches` (names or patterns such as `release/*`; default `main`, `integration`) and target paths have no uncommitted changes. Otherwise `failed` with the reason.
 
 ## 4. Router
 
-LiteLLM chooses the node, so the router only does admission control:
+LiteLLM chooses the server inside a model group, so the router does admission control and size routing:
 
-1. **Cooldown.** If the gateway recently answered 429/503 (or was unreachable), new jobs return `busy` immediately until `cooldown_s` (default 30 s) has passed. No queueing during a cooldown.
-2. **Slots.** A global limit `router.max_agent_slots` (default 4) of concurrent gateway calls per offload-mcp process. Full → wait up to `queue_wait_s` (default 0), then `busy`.
-3. **Estimate.** `est_wait_s = (inflight + 1) × expected_tokens[task] / tps[model]`. `tps` per model group is an EWMA of `completion_tokens / duration`, using `x-litellm-response-duration-ms` and falling back to wall time (seeded from `router.default_tps`). Human load shows up as lower `tps`.
-4. **Admit.** Model groups whose estimate is within `max_wait_s` stay in the preference list. None left → `busy` with `reason` and `best_est_wait_s`.
-5. **Model choice.** Try the first admissible group (config lists LiteLLM model group names, e.g. `qwen3-coder-next`). On 429/503 for that group, try the next. If every group is exhausted, start the cooldown and return `busy`.
-6. **Errors.** Connection errors and timeouts mean the gateway is down: `busy` if the job has made no call yet, otherwise `failed` with `retryable: true` (cloud fallback); either way, cooldown. Any other 4xx is `failed`, `retryable: false`, with the response body truncated in `reason`. There are no cross-node retries; LiteLLM handles those.
+1. **Cooldown.** If the gateway recently answered 429/503 (or was unreachable), new jobs return `busy` immediately until `cooldown_s` (default 30 s, or the gateway's `Retry-After` if longer, capped at 300 s) has passed. No queueing during a cooldown.
+2. **Lease (optional).** With `lease.url` set, the job asks the lease service for a shared slot before its first call and releases it afterwards (docs/LEASE-API.md). No capacity: `busy`. Service unreachable: run under a local limit of `lease.fallback_slots` (default 1) and mark the job `unbudgeted`.
+3. **Size.** The prompt (brief, context, targets) plus a full copy of the targets, plus a reserve, is estimated in tokens (`chars_per_token`). Groups whose `context_tokens` or `max_file_bytes` are too small are dropped. With `router.route: smallest_fit` the rest are tried smallest first, otherwise in the configured order. None fit: `failed`, not retryable, no call made.
+4. **Slots.** A global limit `router.max_agent_slots` (default 4) of concurrent gateway calls per process, and each group's `concurrency`. Full → wait up to `queue_wait_s` (default 0), then `busy`.
+5. **Estimate.** `est_wait_s = waves × expected_tokens[task] / tps[group]`. `tps` per group is an EWMA of `completion_tokens / duration` (from `x-litellm-response-duration-ms`, else wall time; when the reply has no `usage`, tokens are estimated from the text length). The first value comes from `groups.<name>.tps` or `router.default_tps`; **a group with no known speed starts usable (estimated wait 0)** and its speed is learned from the first reply. Human load shows up as lower `tps`.
+6. **Admit.** Groups whose estimate is within `max_wait_s` stay in the list. None left → `busy` with `reason` and `best_est_wait_s`.
+7. **Group choice.** Try the first admissible group. A 429/503 or a prompt that does not fit the group's context (400/413 naming the context window) moves to the next group. A 5xx or unreadable reply from one group also moves to the next group (another group is served by other deployments) and is not a capacity signal, so it does not start the cooldown. All exhausted: any 429/503 among them → cooldown and `busy`; only errors → `failed`, `retryable: true`, naming each group.
+8. **Errors.** Connection errors and timeouts mean the gateway is down: `busy` if the job has made no call yet, otherwise `failed` with `retryable: true` (cloud fallback); either way, cooldown. Any other 4xx is `failed`, `retryable: false`, with the response body truncated in `reason`. There are no cross-server retries; LiteLLM handles those.
 
 `offload_status()` adds a cheap `GET {gateway.url}/health/liveliness` (2 s timeout) to the slot, cooldown and per-model numbers.
 
@@ -90,17 +96,17 @@ The orchestrator then reads only `summary`, `diffstat` and the flagged hunks (`g
 
 ## 6. Telemetry
 
-One JSON record per job, sent to every configured sink (JSONL file by default, optional HTTP POST webhook). **Not** returned to the orchestrator beyond `job_id`.
+One JSON record per job, sent to every configured sink (JSONL file by default, optional HTTP POST webhook). JSONL appends are locked so several processes may share one file; the HTTP sink sends `Authorization: Bearer <token>` when `token_env` names an environment variable that holds one. Records carry optional `project` and `session` labels (names only, from `telemetry.project` / `telemetry.session` or `OFFLOAD_PROJECT` / `OFFLOAD_SESSION`) and never contain briefs or file content. **Not** returned to the orchestrator beyond `job_id`.
 
 ```json
 {
   "schema": 2, "job_id": "...", "ts": "...", "task": "docs",
   "route": "local|busy|failed", "fallback_model": "sonnet",
-  "node": "dgx2", "nodes": ["dgx2"], "model": "qwen3-coder-next",
+  "node": "medium-host", "nodes": ["medium-host"], "model": "qwen3-coder-next",
   "litellm_call_ids": ["..."],
   "local": {"in": 0, "out": 0, "calls": 0, "rounds": 0, "secs": 0.0,
             "tps": 0.0, "by_stage": {"draft": {"in":0,"out":0}, "critic": {"in":0,"out":0}}},
-  "call_log": [{"stage": "draft", "round": 1, "model": "...", "node": "dgx2", "model_id": "...",
+  "call_log": [{"stage": "draft", "round": 1, "model": "...", "node": "medium-host", "model_id": "...",
                 "duration_ms": 0, "call_id": "...", "in": 0, "out": 0}],
   "local_cache": {"read": null, "write": null},
   "counterfactual": {"model": "sonnet", "in": 0, "out": 0,
@@ -108,7 +114,9 @@ One JSON record per job, sent to every configured sink (JSONL file by default, o
   "cloud_overhead": {"in_est": 0, "out_est": 0, "est_cost_usd": null},
   "est_savings_usd": null,
   "est_savings_tokens": 0,
-  "flags": 0, "files": 0
+  "flags": 0, "files": 0,
+  "critic": "ran|skipped|off|null", "budget": "leased|unbudgeted|null",
+  "project": null, "session": null
 }
 ```
 
@@ -137,10 +145,10 @@ One JSON record per job, sent to every configured sink (JSONL file by default, o
 
 | Phase | Do | Exit when |
 |---|---|---|
-| 0 Nodes | Apply `ollama.env` on dgx1–3, pull models, `ollama ps` shows all three resident | all nodes answer `/api/ps` |
-| 1 Gateway | Postgres + LiteLLM + Open WebUI on the VM per `deploy/README.md`; virtual keys; Open WebUI on its own key | chat works through gateway; least-busy spreads load; Logs page shows per-user rows |
+| 0 Servers | Apply `ollama.env` (tuned per size) on each server, set each server's context size, pull models, `ollama ps` shows them resident | all servers answer `/api/ps` |
+| 1 Gateway | Postgres + LiteLLM + Open WebUI on the gateway host per `deploy/README.md`; virtual keys; Open WebUI on its own key | chat works through gateway; each group answers and its context limit is real; Logs page shows per-user rows |
 | 2 MCP via gateway | `offload.yaml` pointing at LiteLLM with this host's virtual key, register in Claude Code, scratch repo | verification curl shows `usage` and `x-litellm-model-api-base`; 5 docs jobs `done`, flags sensible |
-| 3 Load | tune `max_agent_slots`, `NUM_PARALLEL`; run parallel jobs | jobs spread across nodes; busy fallback observed once; offload rows tagged in spend logs |
+| 3 Load | tune `max_agent_slots`, per-group `concurrency` and `NUM_PARALLEL`; run parallel jobs | jobs land on the groups that fit their size; busy fallback observed once; offload rows tagged in spend logs |
 | 4 Orchestrator | roll in per HANDOFF.md, passing `fallback_model` | docs phases route through offload |
 | 5 Measure | 2 weeks of telemetry; nightly job joins records with spend logs | savings and fallback/redo rate known; decide on code tasks |
 
@@ -151,9 +159,10 @@ Track the **redo rate** (jobs `done` locally that the orchestrator then had to r
 | Risk | Mitigation |
 |---|---|
 | Plausible-but-wrong docs pass both local passes | deterministic checks + always-flag rules; cloud reads every flagged hunk |
-| Human chat slowed by agents | `max_agent_slots` cap; lower if people notice; LiteLLM `least-busy` spreads both |
-| Gateway VM down | it is now on the agent path too: offload-mcp returns `busy` (cooldown, no retries pile up) and the orchestrator falls back to a cloud subagent; Open WebUI is down as well |
-| Node down mid-job | LiteLLM routes around it; if the gateway itself errors, `failed retryable` → cloud fallback |
+| Human chat slowed by agents | `max_agent_slots` cap; lower if people notice; per-group `concurrency` keeps room on every server |
+| Gateway host down | it is now on the agent path too: offload-mcp returns `busy` (cooldown, no retries pile up) and the orchestrator falls back to a cloud subagent; Open WebUI is down as well |
+| Server down mid-job | LiteLLM routes around it inside a group; a 5xx from a whole group moves the job to the next group; if the gateway itself errors, `failed retryable` → cloud fallback |
 | Missing `usage` or headers from the gateway | tokens/node recorded as `null` with a warning; jobs still complete; cost job skips null rows |
+| Secrets read by the server itself | deny-list on `paths` and `context_paths` (default on, symlink and `..` safe); nothing refused is ever read |
 | Prompt injection via repo files | model output only touches `paths` inside `repo`; nothing executed except allow-listed `--help`, `py_compile`, `bash -n` |
-| Endpoint exposure | Ollama ports firewalled to the gateway VM only; the gateway reachable from orchestrator machines and Open WebUI, authenticated by per-host virtual keys; no internet exposure |
+| Endpoint exposure | Ollama ports firewalled to the gateway host only; the gateway reachable from orchestrator machines and Open WebUI, authenticated by per-host virtual keys; no internet exposure |
