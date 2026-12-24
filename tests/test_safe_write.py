@@ -71,9 +71,9 @@ def test_a_second_job_on_the_same_file_is_busy_and_the_file_is_free_afterwards(t
     async def both():
         return await asyncio.gather(job(), job(paths=["./docs//a.md", "docs/b.md"]))
 
-    first, second = asyncio.run(both())
-    assert (first["status"], second["status"]) == ("done", "busy")
-    assert "docs/a.md" in second["reason"] and len(records(tmp_path)) == 2
+    busy, done = sorted(asyncio.run(both()), key=lambda r: r["status"])    # either may get there first
+    assert (busy["status"], done["status"]) == ("busy", "done")
+    assert "docs/a.md" in busy["reason"] and len(records(tmp_path)) == 2
     git(two, "commit", "-qam", "x")
     gw.default_response = lambda payload: "[]" if payload["model"] == "qwen3:32b" else GOOD.replace("new", "newer")
     assert asyncio.run(job())["status"] == "done"
