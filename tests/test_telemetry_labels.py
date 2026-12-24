@@ -47,7 +47,13 @@ def test_config_label_beats_environment(tmp_path, monkeypatch):
     assert lines(tmp_path)[0]["project"] == "from-config"
 
 
-@pytest.mark.parametrize("bad", ["has space", "multi\nline", "x" * 65, "<script>", "a;b", ""])
+@pytest.mark.parametrize("name", ["Home Garden", "Caf\u00e9", "group/app", "x" * 100])
+def test_ordinary_folder_names_are_labels(tmp_path, name):
+    emit(make(tmp_path, project=name))
+    assert lines(tmp_path)[0]["project"] == name
+
+
+@pytest.mark.parametrize("bad", ["multi\nline", "x" * 101, "<script>", "/srv/app", "~/app", "C:\\app", "C:/app", "a/../b", " app", ""])
 def test_labels_are_names_only_anything_else_is_dropped(tmp_path, bad):
     emit(make(tmp_path, project=bad, session="ok-1"))
     (r,) = lines(tmp_path)

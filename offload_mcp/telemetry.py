@@ -29,7 +29,8 @@ except ImportError:
 
 log = logging.getLogger("offload.telemetry")
 ENV_PROJECT, ENV_SESSION = "OFFLOAD_PROJECT", "OFFLOAD_SESSION"
-_LABEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:@/+-]{0,63}")
+LABEL_MAX = 100
+_DRIVE_RE = re.compile(r"[A-Za-z]:[\\/]")
 SCHEMA = 2
 PRICE_KEYS = ("input", "output", "cache_read", "cache_write")
 
@@ -143,12 +144,14 @@ def build_record(*, job_id: str, task: str, route: str, fallback_model: str | No
 
 
 def clean_label(value: object, what: str) -> str | None:
-    """A label is a name, nothing else: anything that does not look like one is dropped."""
+    """A label is a name, nothing else: an ordinary folder or project name such as "Home Garden" or
+    "group/app". Paths, control characters and very long text are dropped."""
     if value is None or value == "":
         return None
-    if isinstance(value, str) and _LABEL_RE.fullmatch(value):
+    if (isinstance(value, str) and len(value) <= LABEL_MAX and value.isprintable() and value == value.strip()
+            and value[0].isalnum() and "\\" not in value and ".." not in value and not _DRIVE_RE.match(value)):
         return value
-    log.warning("telemetry %s label ignored: use only letters, digits and . _ : @ / + - (max 64)", what)
+    log.warning("telemetry %s label ignored: use a plain name of at most %d characters, not a path", what, LABEL_MAX)
     return None
 
 
