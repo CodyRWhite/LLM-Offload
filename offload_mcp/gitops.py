@@ -1,12 +1,14 @@
 """Git preconditions, path safety and applying results. Never commits, never pushes."""
 from __future__ import annotations
 
+import fnmatch
 import os
 import posixpath
 import re
 import subprocess
 from pathlib import Path
 
+from .config import DENY_EXEMPT_SUFFIXES
 from .flags import build_hunks, count_changes
 
 JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -71,6 +73,48 @@ def safe_path(root: Path, rel: str, allowed: set[str] | list[str] | None = None)
     if full != root and root not in full.parents:
         raise GitOpsError(f"path escapes repo (symlink?): {rel}")
     return full
+
+
+def _deny_match(rel: str, patterns: list[str]) -> str | None:
+    """First pattern that matches `rel` (a normalized relative posix path), else None."""
+    parts = [x for x in rel.lower().split("/") if x and x != "."]
+    if not parts or parts[-1].endswith(DENY_EXEMPT_SUFFIXES):
+        return None
+    prefixes = ["/".join(parts[:i]) for i in range(1, len(parts) + 1)]
+    for pat in patterns:
+        pl = pat.lower().strip().strip("/")
+        if not pl:
+            continue
+        if "/" in pl:
+            if any(fnmatch.fnmatchcase(pre, pl) for pre in prefixes):
+                return pat
+        elif any(fnmatch.fnmatchcase(part, pl) for part in parts):
+            return pat
+    return None
+
+
+def check_denied(root: Path, rels: list[str], patterns: list[str]) -> None:
+    """Refuse sensitive files. Each path is checked as written (after '..' folding) and again after
+    following symlinks, so an innocent-looking link to `.env` is caught. Reports every offender."""
+    hits: list[str] = []
+    for rel in rels:
+        norm = posixpath.normpath(rel.replace("\\", "/"))
+        hit = _deny_match(norm, patterns)
+        via = ""
+        if hit is None:
+            try:
+                real = safe_path(root, rel).relative_to(root).as_posix()
+            except (GitOpsError, ValueError):
+                continue   # path problems are reported by the normal checks
+            hit = _deny_match(real, patterns)
+            if hit is not None:
+                via = f" via symlink to {real}"
+        if hit is not None:
+            hits.append(f"{rel} (matches '{hit}'{via})")
+    if hits:
+        raise GitOpsError(
+            "refused by the sensitive-path deny-list, never read or sent to a model: " + "; ".join(hits)
+            + ". Remove them from paths/context_paths, or use a cloud subagent.")
 
 
 def read_text(root: Path, rel: str, max_bytes: int) -> str | None:

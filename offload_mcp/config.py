@@ -28,6 +28,24 @@ DEFAULT_FLAG_PATTERNS = [
 ]
 
 
+# Files the server itself would otherwise read and send to a model. Claude's own read
+# restrictions do not apply to this process, so it carries its own deny-list. Patterns are
+# case-insensitive globs matched against every path component (a pattern containing "/" is
+# matched against the whole relative path and each of its leading folders).
+DEFAULT_DENY_PATHS = [
+    ".env", ".env.*", "*.env",
+    "*.pem", "*.key", "*.p12", "*.pfx", "*.jks", "*.keystore", "*.kdbx",
+    "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*",
+    ".netrc", "_netrc", ".npmrc", ".pypirc", ".pgpass", ".git-credentials", ".htpasswd",
+    "credentials", "credentials.*", "service-account*.json", "service_account*.json",
+    "*.tfstate", "*.tfstate.*", "*.tfvars",
+    "secret", "secrets", ".secrets", "secret.*", "secrets.*", "*.secret", "*.secrets",
+    ".ssh", ".aws", ".gnupg", ".kube", ".docker",
+]
+# Template files that carry no secrets, exempt from the patterns above.
+DENY_EXEMPT_SUFFIXES = (".example", ".sample", ".template", ".dist")
+
+
 class ModelsCfg(BaseModel):
     # Preference lists, best first. Entries are LiteLLM model group names (the `model_name`
     # values in the gateway's model_list), not Ollama tags.
@@ -74,13 +92,21 @@ class PipelineCfg(BaseModel):
     max_file_bytes: int = 200 * 1024
     critic_enabled: bool = True
     shrink_threshold: float = 0.6      # docs: hard error if a file shrinks by more than this fraction
+    # Exact branch names or glob patterns such as "release/*".
     protected_branches: list[str] = Field(default_factory=lambda: ["main", "integration"])
+    # Sensitive-path deny-list, applied to `paths` and `context_paths`. deny_paths adds to the
+    # built-in list; deny_defaults: false switches the built-in list off.
+    deny_paths: list[str] = Field(default_factory=list)
+    deny_defaults: bool = True
     flag_patterns: list[str] = Field(default_factory=lambda: list(DEFAULT_FLAG_PATTERNS))
     max_flagged: int = 30
     max_summary_chars: int = 300
     # Commands whose `--help` may be executed (5 s timeout) to check CLI flags in docs.
     allowlisted_commands: list[str] = Field(default_factory=list)
     help_timeout_s: float = 5.0
+
+    def deny_list(self) -> list[str]:
+        return ([*DEFAULT_DENY_PATHS] if self.deny_defaults else []) + list(self.deny_paths)
 
 
 class SinkCfg(BaseModel):

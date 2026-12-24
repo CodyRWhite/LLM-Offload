@@ -174,6 +174,7 @@ class Pipeline:
         root: Path = await asyncio.to_thread(gitops.resolve_repo, repo)
         allowed = list(dict.fromkeys(norm_path(p) for p in paths))
         ctx_paths = [p for p in dict.fromkeys(norm_path(p) for p in context_paths) if p not in allowed]
+        await asyncio.to_thread(gitops.check_denied, root, [*allowed, *ctx_paths], pc.deny_list())
         await asyncio.to_thread(gitops.check_preconditions, root, allowed, pc.protected_branches)
 
         def load() -> tuple[dict[str, str | None], dict[str, str]]:
