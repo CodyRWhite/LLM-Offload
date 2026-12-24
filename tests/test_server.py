@@ -25,7 +25,7 @@ def test_tool_schema_is_small_and_typed():
     desc = tools["offload_edit"].description
     assert "busy" in desc
     assert "fallback_model: the cloud model you would run this job on yourself (and will, if this returns" in desc
-    assert "Used for cost accounting." in desc
+    assert "Cost baseline; with effort routing it also picks the local tier" in desc
 
 
 def test_report_not_found(tmp_path):

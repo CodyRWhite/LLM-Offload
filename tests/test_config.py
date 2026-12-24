@@ -29,7 +29,7 @@ def test_litellm_example_defines_the_same_groups_as_the_offload_example():
 
 def test_commented_effort_block_in_the_example_is_valid():
     text = (ROOT / "config" / "offload.example.yaml").read_text()
-    lines = [ln[3:] if ln.startswith("  # ") else ln for ln in text.splitlines()]
+    lines = [ln[4:] if ln.startswith("  # ") else ln for ln in text.splitlines()]
     start = next(i for i, ln in enumerate(lines) if ln.startswith("effort:"))
     block = "\n".join(["router:", *("  " + ln for ln in lines[start:start + 4])])
     cfg = load_config_from_text(block, text)
