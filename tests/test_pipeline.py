@@ -147,7 +147,7 @@ def test_high_severity_critic_retries_then_fails_when_out_of_rounds(repo, tmp_pa
 
 def test_busy_when_over_max_wait_emits_telemetry(repo, tmp_path):
     node = FakeGateway()
-    cfg, p = build(tmp_path, node)
+    cfg, p = build(tmp_path, node, router={"default_tps": {"qwen3-coder-next": 20, "qwen3-coder:30b": 20}})
     res = go(p, repo, max_wait_s=1)
     assert res["status"] == "busy" and res["route"] == "busy" and res["best_est_wait_s"] > 1
     assert res["fallback_model"] == "sonnet"

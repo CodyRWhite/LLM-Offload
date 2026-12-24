@@ -145,7 +145,6 @@ class Router:
         for n in m.critic:
             kinds.setdefault(n, "critic")
         models = {n: {"tps": None if (t := self.get_tps(n)) is None else round(t, 1),
-                      "tps_known": self.get_tps(n) is not None,
                       "est_wait_s": round(self.est_wait(n, k), 1)}
                   for n, k in kinds.items()}
         draft_models = m.draft.get("docs") or next(iter(m.draft.values()), [])
