@@ -129,8 +129,23 @@ class Pipeline:
             return _Stop("busy", reason, best_est_wait_s=best)
         return _Stop("failed", f"local capacity lost: {reason}", True)
 
+    def _fit(self, models: list[str], messages: list[dict[str, str]], out_tokens: float,
+             file_bytes: int) -> list[str]:
+        """Narrow `models` to the groups whose context window and file limit can take this call."""
+        rc = self.cfg.router
+        chars = sum(len(m["content"]) for m in messages)
+        need = chars / rc.chars_per_token + out_tokens + rc.context_reserve_tokens
+        fits = self.router.fit(models, need, file_bytes)
+        if not fits:
+            ctx = [g.context_tokens for m in models if (g := self.cfg.group(m)) and g.context_tokens]
+            raise _Stop("failed", f"too large for every configured model group: needs about {need:.0f} tokens"
+                        f" of context and files up to {file_bytes} bytes"
+                        + (f" (largest group context: {max(ctx)} tokens)" if ctx else ""), False)
+        return fits
+
     async def _llm(self, job: _Job, stage: str, kind: str, models: list[str],
-                   messages: list[dict[str, str]], max_wait_s: float | None) -> tuple[str, ChatResult]:
+                   messages: list[dict[str, str]], max_wait_s: float | None, *,
+                   out_tokens: float = 0.0, file_bytes: int = 0) -> tuple[str, ChatResult]:
         """One chat call through the gateway. Tries each admissible model group in order.
 
         429/503 (no capacity) and 5xx or malformed replies (that group's servers are failing) both
@@ -140,11 +155,16 @@ class Pipeline:
         failure stops at once (all groups share the gateway), and so does a 4xx (the request itself
         is wrong)."""
         meta = CallMeta(job.job_id, job.task, stage, job.rounds, job.fallback_model)
+        models = self._fit(models, messages, out_tokens, file_bytes)
         try:
             async with self.router.acquire(kind, models, max_wait_s) as slot:
                 busy: list[str] = []
                 broken: list[str] = []
+                full: list[str] = []
                 for model in slot.models:
+                    if not self.router.begin_call(model):    # filled up since we were admitted
+                        full.append(model)
+                        continue
                     try:
                         res = await self.backend.chat(model, messages, meta)
                     except BusyError as e:
@@ -160,6 +180,8 @@ class Pipeline:
                         log.warning("%s call on %s failed, trying the next group: %s", stage, model, e)
                         broken.append(f"{model}: {e}"[:150])
                         continue
+                    finally:
+                        self.router.end_call(model)
                     self.router.record_result(model, res.completion_tokens, res.duration_ms, res.wall_s)
                     return model, res
                 if busy:
@@ -168,6 +190,8 @@ class Pipeline:
                     if broken:
                         why += "; errors from " + "; ".join(broken)
                     raise self._unavailable(job, why)
+                if full and not broken:      # our own concurrency limit, not a gateway signal: no cooldown
+                    raise self._unavailable(job, "at the concurrency limit: " + ", ".join(full))
                 raise _Stop("failed", "gateway error from every model group: " + "; ".join(broken)[:300], True)
         except NoCapacityError as nc:
             raise self._unavailable(job, nc.reason, nc.best_est_wait_s) from None
@@ -196,33 +220,40 @@ class Pipeline:
         await asyncio.to_thread(gitops.check_denied, root, [*allowed, *ctx_paths], pc.deny_list())
         await asyncio.to_thread(gitops.check_preconditions, root, allowed, pc.protected_branches)
 
+        draft_models = self.cfg.models.draft.get(task) or []
+        if not draft_models:
+            raise _Stop("failed", f"no draft models configured for task '{task}'", False)
+        # largest file any candidate group accepts; each call is then narrowed to the groups that fit
+        read_cap = max(self.cfg.group_max_file_bytes(m) for m in draft_models)
+
         def load() -> tuple[dict[str, str | None], dict[str, str], dict[str, gitops.TextFormat]]:
             origs: dict[str, str | None] = {}
             fmts: dict[str, gitops.TextFormat] = {}
             for p in allowed:
-                got = gitops.read_file(root, p, pc.max_file_bytes)
+                got = gitops.read_file(root, p, read_cap)
                 origs[p] = None if got is None else got[0]
                 if got is not None:
                     fmts[p] = got[1]
             ctx: dict[str, str] = {}
             for p in ctx_paths:
-                t = gitops.read_text(root, p, pc.max_file_bytes)
+                t = gitops.read_text(root, p, read_cap)
                 if t is None:
                     raise gitops.GitOpsError(f"context file not found: {p}")
                 ctx[p] = t
             return origs, ctx, fmts
 
         originals, context, formats = await asyncio.to_thread(load)
-        draft_models = self.cfg.models.draft.get(task) or []
-        if not draft_models:
-            raise _Stop("failed", f"no draft models configured for task '{task}'", False)
+        file_bytes = max((len(t.encode("utf-8")) for t in [*(o for o in originals.values() if o), *context.values()]),
+                         default=0)
+        target_tokens = sum(len(o) for o in originals.values() if o) / self.cfg.router.chars_per_token
 
         errors: list[str] | None = None
         for rnd in range(1, pc.max_rounds + 1):
             job.rounds = rnd
             msgs = build_draft_messages(task=task, brief=brief, allowed_paths=allowed, context=context,
                                         targets=originals, errors=errors)
-            model, res = await self._llm(job, "draft", task, draft_models, msgs, max_wait_s)
+            model, res = await self._llm(job, "draft", task, draft_models, msgs, max_wait_s,
+                                         out_tokens=target_tokens * 1.15, file_bytes=file_bytes)
             stat = self._stat("draft", model, res, rnd)
             job.calls.append(stat)
             draft = parse_draft(res.text)
@@ -275,7 +306,8 @@ class Pipeline:
         diffs = {p: file_patch(p, o, n) for p, (o, n) in changes.items()}
         msgs = build_critic_messages(brief=brief, context=context, diffs=diffs)
         try:
-            model, res = await self._llm(job, "critic", "critic", models, msgs, max_wait_s)
+            model, res = await self._llm(job, "critic", "critic", models, msgs, max_wait_s,
+                                         out_tokens=self.cfg.router.expected_tokens.get("critic", 800.0))
         except _Stop as s:
             return f"critic skipped: {s.reason}"[:300]
         job.calls.append(self._stat("critic", model, res, job.rounds))

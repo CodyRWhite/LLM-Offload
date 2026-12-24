@@ -43,6 +43,7 @@ class Router:
         self.backend = backend
         self.clock = clock
         self.inflight = 0
+        self.inflight_by_group: dict[str, int] = {}
         self.tps: dict[str, float] = {}
         self.cooldown_until = 0.0
 
@@ -66,8 +67,45 @@ class Router:
         v = self.tps.get(model)
         if v:
             return v
+        g = self.cfg.group(model)
+        if g and g.tps:
+            return g.tps
         rc = self.cfg.router
         return rc.default_tps.get(model, rc.default_tps_fallback)
+
+    # ---- per-group limits and size routing ---------------------------
+    def group_inflight(self, model: str) -> int:
+        return self.inflight_by_group.get(model, 0)
+
+    def group_full(self, model: str) -> bool:
+        g = self.cfg.group(model)
+        return bool(g and g.concurrency and self.group_inflight(model) >= g.concurrency)
+
+    def begin_call(self, model: str) -> bool:
+        """Reserve one call on a group; False if the group is at its concurrency limit.
+        Synchronous on purpose: no await between the check and the reservation."""
+        if self.group_full(model):
+            return False
+        self.inflight_by_group[model] = self.group_inflight(model) + 1
+        return True
+
+    def end_call(self, model: str) -> None:
+        self.inflight_by_group[model] = max(0, self.group_inflight(model) - 1)
+
+    def fit(self, models: list[str], need_tokens: float, max_file_bytes: int = 0) -> list[str]:
+        """The groups whose context window and file-size limit can take this job, in routing order."""
+        out = []
+        for m in models:
+            g = self.cfg.group(m)
+            if g and g.context_tokens and need_tokens > g.context_tokens:
+                continue
+            if max_file_bytes and max_file_bytes > self.cfg.group_max_file_bytes(m):
+                continue
+            out.append(m)
+        if self.cfg.router.route == "smallest_fit":
+            out.sort(key=lambda m: (self.cfg.group(m).context_tokens if self.cfg.group(m) and
+                                    self.cfg.group(m).context_tokens else float("inf")))
+        return out
 
     def record_result(self, model: str, completion_tokens: int | None, duration_ms: float | None,
                       wall_s: float) -> None:
@@ -92,17 +130,26 @@ class Router:
         if tps is None:
             return 0.0
         exp = self.cfg.router.expected_tokens.get(kind, 3000.0)
-        return (self.inflight + 1) * exp / max(tps, 1e-6)
+        # a configured group is a separate set of servers: its own queue counts, not the whole process
+        g = self.cfg.group(model)
+        queue = self.group_inflight(model) if g else self.inflight
+        waves = queue // g.concurrency + 1 if g and g.concurrency else queue + 1
+        return waves * exp / max(tps, 1e-6)
 
     def _try_reserve(self, kind: str, models: list[str], max_wait_s: float) -> tuple[Slot | None, str, float | None]:
         if self.in_cooldown():
             return None, f"gateway cooling down for {self.cooldown_remaining():.0f}s", None
         if not models:
             return None, "no models configured", None
+        if self.inflight >= self.slots:
+            best = min((self.est_wait(m, kind) for m in models), default=None)
+            return None, f"all {self.slots} agent slots in use", best
+        free = [m for m in models if not self.group_full(m)]
+        if not free:
+            return None, "every model group that fits is at its concurrency limit", None
+        models = free
         ests = [(m, self.est_wait(m, kind)) for m in models]
         best = min(e for _m, e in ests)
-        if self.inflight >= self.slots:
-            return None, f"all {self.slots} agent slots in use", best
         ok = [m for m, e in ests if e <= max_wait_s]
         if not ok:
             return None, f"estimated wait {best:.0f}s exceeds max_wait_s={max_wait_s:.0f}", best
@@ -144,11 +191,19 @@ class Router:
                 kinds.setdefault(n, task)
         for n in m.critic:
             kinds.setdefault(n, "critic")
-        models = {n: {"tps": None if (t := self.get_tps(n)) is None else round(t, 1),
-                      "est_wait_s": round(self.est_wait(n, k), 1)}
-                  for n, k in kinds.items()}
+        def entry(n: str, k: str) -> dict:
+            t = self.get_tps(n)
+            e: dict = {"tps": None if t is None else round(t, 1), "est_wait_s": round(self.est_wait(n, k), 1)}
+            g = self.cfg.group(n)
+            if g:
+                e.update(inflight=self.group_inflight(n), concurrency=g.concurrency,
+                         context_tokens=g.context_tokens, max_file_bytes=self.cfg.group_max_file_bytes(n))
+            return e
+
+        models = {n: entry(n, k) for n, k in kinds.items()}
         draft_models = m.draft.get("docs") or next(iter(m.draft.values()), [])
-        draft_ok = any(self.est_wait(n, "docs") <= self.cfg.router.max_wait_s for n in draft_models)
+        draft_ok = any(self.est_wait(n, "docs") <= self.cfg.router.max_wait_s and not self.group_full(n)
+                       for n in draft_models)
         available = (reachable and not self.in_cooldown() and self.inflight < self.slots and draft_ok)
         return {
             "local_available": available,

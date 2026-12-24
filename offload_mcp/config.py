@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, Field
@@ -58,6 +58,18 @@ class ModelsCfg(BaseModel):
     critic: list[str] = Field(default_factory=lambda: ["qwen3:32b"])
 
 
+class GroupCfg(BaseModel):
+    """One named LiteLLM model group, i.e. one pool member (or class of members) with its own size.
+
+    Every field is optional; a group that is not listed, or a field left out, means "no limit" or
+    "learn it", which is how older configs behaved."""
+
+    context_tokens: int | None = None    # context window the server really runs with (prompt + output)
+    max_file_bytes: int | None = None    # largest file this group is given (default: pipeline.max_file_bytes)
+    concurrency: int | None = None       # concurrent calls this group's servers can take
+    tps: float | None = None             # seed tokens/sec until real responses refine it
+
+
 class GatewayCfg(BaseModel):
     """The LiteLLM proxy: the only thing offload-mcp talks to."""
 
@@ -85,6 +97,11 @@ class RouterCfg(BaseModel):
     # starts usable (estimated wait 0) and its speed is learned from the first response.
     default_tps: dict[str, float] = Field(default_factory=dict)
     default_tps_fallback: float | None = None   # optional seed for every group not listed above
+    # Order in which the groups that fit a job are tried: "list" = as written in models.*,
+    # "smallest_fit" = smallest context first, so small jobs leave the big servers free.
+    route: Literal["list", "smallest_fit"] = "list"
+    chars_per_token: float = 3.5       # to estimate prompt/output size from text
+    context_reserve_tokens: int = 1500 # headroom for the system prompt and a model's thinking
 
 
 class PipelineCfg(BaseModel):
@@ -141,10 +158,18 @@ class Config(BaseModel):
     gateway: GatewayCfg = Field(default_factory=GatewayCfg)
     models: ModelsCfg = Field(default_factory=ModelsCfg)
     router: RouterCfg = Field(default_factory=RouterCfg)
+    groups: dict[str, GroupCfg] = Field(default_factory=dict)   # per model group: size, limits, speed seed
     pipeline: PipelineCfg = Field(default_factory=PipelineCfg)
     telemetry: TelemetryCfg = Field(default_factory=TelemetryCfg)
     # Filled by load_config: directory of the config file (for relative paths).
     base_dir: Path = Field(default_factory=Path.cwd, exclude=True)
+
+    def group(self, name: str) -> GroupCfg | None:
+        return self.groups.get(name)
+
+    def group_max_file_bytes(self, name: str) -> int:
+        g = self.groups.get(name)
+        return g.max_file_bytes if g and g.max_file_bytes else self.pipeline.max_file_bytes
 
     def resolve_path(self, p: str) -> Path:
         path = Path(p).expanduser()
