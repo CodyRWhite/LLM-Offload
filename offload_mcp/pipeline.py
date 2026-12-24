@@ -177,17 +177,23 @@ class Pipeline:
         await asyncio.to_thread(gitops.check_denied, root, [*allowed, *ctx_paths], pc.deny_list())
         await asyncio.to_thread(gitops.check_preconditions, root, allowed, pc.protected_branches)
 
-        def load() -> tuple[dict[str, str | None], dict[str, str]]:
-            origs = {p: gitops.read_text(root, p, pc.max_file_bytes) for p in allowed}
+        def load() -> tuple[dict[str, str | None], dict[str, str], dict[str, gitops.TextFormat]]:
+            origs: dict[str, str | None] = {}
+            fmts: dict[str, gitops.TextFormat] = {}
+            for p in allowed:
+                got = gitops.read_file(root, p, pc.max_file_bytes)
+                origs[p] = None if got is None else got[0]
+                if got is not None:
+                    fmts[p] = got[1]
             ctx: dict[str, str] = {}
             for p in ctx_paths:
                 t = gitops.read_text(root, p, pc.max_file_bytes)
                 if t is None:
                     raise gitops.GitOpsError(f"context file not found: {p}")
                 ctx[p] = t
-            return origs, ctx
+            return origs, ctx, fmts
 
-        originals, context = await asyncio.to_thread(load)
+        originals, context, formats = await asyncio.to_thread(load)
         draft_models = self.cfg.models.draft.get(task) or []
         if not draft_models:
             raise _Stop("failed", f"no draft models configured for task '{task}'", False)
@@ -209,6 +215,8 @@ class Pipeline:
                                              allowed=allowed, task=task, cfg=pc, repo_root=root)
                 errs += vr.errors
                 files, warnings = vr.files, vr.warnings
+                files = {p: gitops.conform_final_newline(t, formats[p]) if p in formats else t
+                         for p, t in files.items()}
             if errs:
                 errors = errs
                 log.info("job %s round %d rejected: %s", job_id, rnd, errs[:3])
@@ -232,7 +240,7 @@ class Pipeline:
             job.successful_draft = stat
             job.model = model
             return await self._finish(job, root, job_id, mode, allowed, draft.summary, changes,
-                                      warnings, issues, extra)
+                                      warnings, issues, extra, formats)
         raise _Stop("failed", f"no valid draft after {pc.max_rounds} rounds: " + "; ".join((errors or [])[:3]), False)
 
     async def _critic(self, job: _Job, task: str, brief: str, context: dict[str, str],
@@ -255,17 +263,21 @@ class Pipeline:
 
     async def _finish(self, job: _Job, root: Path, job_id: str, mode: str, allowed: list[str], summary: str,
                       changes: dict[str, tuple[str | None, str]], warnings: list, issues: list[dict],
-                      extra: list[tuple[str, str]]) -> dict[str, Any]:
+                      extra: list[tuple[str, str]],
+                      formats: dict[str, gitops.TextFormat]) -> dict[str, Any]:
         pc = self.cfg.pipeline
         flags = compute_flags(changes, warnings, issues, pc, extra)
         job.flags, job.files = len(flags), len(changes)
         patch_path = None
         if changes:
             if mode == "patch":
-                text = "".join(file_patch(p, o, n) for p, (o, n) in changes.items())
+                # the patch must match the bytes on disk (CRLF, BOM), or `git apply` rejects it
+                def raw(p: str, t: str | None) -> str | None:
+                    return None if t is None else gitops.render_text(t, formats.get(p, gitops.TextFormat()))
+                text = "".join(file_patch(p, raw(p, o), raw(p, n)) for p, (o, n) in changes.items())
                 patch_path = await asyncio.to_thread(gitops.write_patch, root, job_id, text)
             else:
-                await asyncio.to_thread(gitops.apply_write, root, {p: n for p, (_o, n) in changes.items()}, allowed)
+                await asyncio.to_thread(gitops.apply_write, root, {p: n for p, (_o, n) in changes.items()}, allowed, formats)
             diffstat = await asyncio.to_thread(gitops.diffstat, root, changes, mode)
         else:
             diffstat = "no changes"

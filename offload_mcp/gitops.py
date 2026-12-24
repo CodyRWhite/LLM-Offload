@@ -6,6 +6,7 @@ import os
 import posixpath
 import re
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 
 from .config import DENY_EXEMPT_SUFFIXES
@@ -117,8 +118,51 @@ def check_denied(root: Path, rels: list[str], patterns: list[str]) -> None:
             + ". Remove them from paths/context_paths, or use a cloud subagent.")
 
 
-def read_text(root: Path, rel: str, max_bytes: int) -> str | None:
-    """UTF-8 text of a repo file, or None if it does not exist."""
+@dataclass(frozen=True)
+class TextFormat:
+    """How a file was stored, so an edit can put it back the same way."""
+
+    bom: bool = False
+    eol: str = "\n"            # "\n" or "\r\n" (the more common one; ties go to "\n")
+    final_newline: bool = True
+
+
+def decode_text(data: bytes, rel: str) -> tuple[str, TextFormat]:
+    """UTF-8 bytes -> (text with LF line ends and no BOM, the format to restore on write)."""
+    if b"\x00" in data:
+        raise GitOpsError(f"binary file refused: {rel}")
+    bom = data.startswith(b"\xef\xbb\xbf")
+    try:
+        text = data[3:].decode("utf-8") if bom else data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise GitOpsError(f"file is not valid UTF-8: {rel}") from None
+    crlf = text.count("\r\n")
+    lf = text.count("\n") - crlf
+    eol = "\r\n" if crlf > lf else "\n"
+    text = text.replace("\r\n", "\n")
+    final = text.endswith("\n") or not text
+    return text, TextFormat(bom, eol, final)
+
+
+def conform_final_newline(text: str, fmt: TextFormat) -> str:
+    """Make the end of `text` match the original file (drafts always end with a newline)."""
+    if fmt.final_newline:
+        return text if text.endswith("\n") or not text else text + "\n"
+    return text[:-1] if text.endswith("\n") else text
+
+
+def render_text(text: str, fmt: TextFormat) -> str:
+    """LF text -> the str that is stored on disk (BOM as U+FEFF, original line ends)."""
+    out = text if fmt.eol == "\n" else text.replace("\n", fmt.eol)
+    return "\ufeff" + out if fmt.bom else out
+
+
+def encode_text(text: str, fmt: TextFormat) -> bytes:
+    return render_text(text, fmt).encode("utf-8")
+
+
+def read_file(root: Path, rel: str, max_bytes: int) -> tuple[str, TextFormat] | None:
+    """(LF-normalized text, format) of a repo file, or None if it does not exist."""
     p = safe_path(root, rel)
     if not p.exists():
         return None
@@ -127,13 +171,13 @@ def read_text(root: Path, rel: str, max_bytes: int) -> str | None:
     size = p.stat().st_size
     if size > max_bytes:
         raise GitOpsError(f"file too large: {rel} ({size} bytes > {max_bytes})")
-    data = p.read_bytes()
-    if b"\x00" in data:
-        raise GitOpsError(f"binary file refused: {rel}")
-    try:
-        return data.decode("utf-8")
-    except UnicodeDecodeError:
-        raise GitOpsError(f"file is not valid UTF-8: {rel}") from None
+    return decode_text(p.read_bytes(), rel)
+
+
+def read_text(root: Path, rel: str, max_bytes: int) -> str | None:
+    """LF-normalized UTF-8 text of a repo file, or None if it does not exist."""
+    r = read_file(root, rel, max_bytes)
+    return None if r is None else r[0]
 
 
 def check_preconditions(root: Path, paths: list[str], protected: list[str]) -> str:
@@ -169,13 +213,14 @@ def _ensure_excluded(root: Path) -> None:
         pass
 
 
-def apply_write(root: Path, files: dict[str, str], allowed: list[str]) -> None:
+def apply_write(root: Path, files: dict[str, str], allowed: list[str],
+                formats: dict[str, TextFormat] | None = None) -> None:
+    """Write LF `files` to the tree, restoring each existing file's line ends, BOM and final newline."""
     for rel, text in files.items():
         full = safe_path(root, rel, allowed)
         full.parent.mkdir(parents=True, exist_ok=True)
         full = safe_path(root, rel, allowed)   # re-check after mkdir
-        with open(full, "w", encoding="utf-8", newline="") as fh:
-            fh.write(text)
+        full.write_bytes(encode_text(text, (formats or {}).get(rel, TextFormat())))
 
 
 def write_patch(root: Path, job_id: str, patch_text: str) -> str:

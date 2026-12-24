@@ -6,7 +6,7 @@ import pytest
 from offload_mcp import gitops
 from offload_mcp.config import PipelineCfg
 
-from test_pipeline import GOOD, build, git, go, repo  # noqa: F401  (fixtures)
+from test_pipeline import GOOD, api_key, build, git, go, repo  # noqa: F401  (fixtures)
 from fakes import FakeGateway
 
 
