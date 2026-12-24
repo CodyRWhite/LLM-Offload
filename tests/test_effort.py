@@ -107,8 +107,8 @@ def test_effort_order_wins_over_smallest_fit(repo, tmp_path):
 
 
 def test_too_big_job_is_not_sent_to_a_tier_outside_its_list(repo, tmp_path):
-    big = ORIG + ("A line of filler text that makes this document much longer.\n" * 120)   # too big for small
-    commit_big(repo, big)
+    mid = ORIG + ("A line of filler text that makes this document much longer.\n" * 50)   # 3 KB: over small's context
+    commit_big(repo, mid)
     gw = FakeGateway()
     cfg, p = make(tmp_path, gw, effort={"haiku": ["small"], "sonnet": ["medium"]})
     res = go(p, repo, fallback_model="haiku")
@@ -116,6 +116,9 @@ def test_too_big_job_is_not_sent_to_a_tier_outside_its_list(repo, tmp_path):
     assert "too large" in res["reason"] and "effort 'haiku' allows only small" in res["reason"]
     assert gw.chat_calls == []                      # medium and large were never tried
     assert records(tmp_path)[0]["route"] == "failed" and records(tmp_path)[0]["effort"] == "haiku"
+    big = ORIG + ("A line of filler text that makes this document much longer.\n" * 120)    # 7 KB: over small's file limit
+    commit_big(repo, big)
+    assert "too large" in go(p, repo, fallback_model="haiku", job_id="j3")["reason"] and gw.chat_calls == []
     gw.responses = ["<<<FILE docs/a.md>>>\n" + big + "More.\n<<<END>>>\nSUMMARY: x\n", "[]"]
     assert go(p, repo, fallback_model="sonnet", job_id="j2")["model"] == "medium"
 
