@@ -11,12 +11,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import anyio
+
 from . import gitops
 from .backend import (BackendError, BusyError, CallMeta, ChatResult, ContextTooLargeError, GatewayBackend,
                       GatewayDownError, JobFailedError)
 from .config import Config
 from .flags import compute_flags, file_patch
-from .lease import LeaseBusy, LeaseClient
+from .lease import LeaseBusy, LeaseClient, LeaseHandle, LeaseRejected
 from .parse import parse_draft, parse_issues
 from .paths import PathError, canonical_path
 from .prompts import build_critic_messages, build_draft_messages, issues_to_errors
@@ -47,7 +49,8 @@ class _Job:
     files: int = 0
     critic: str = "none"          # ran | skipped | off | none (no changes to review)
     critic_note: str = ""
-    budget: str | None = None     # leased | unbudgeted | None (no lease service configured)
+    budget: str | None = None     # leased | lost | unbudgeted | None (no lease service configured)
+    lease: LeaseHandle | None = None
 
     @property
     def node(self) -> str | None:
@@ -103,20 +106,32 @@ class Pipeline:
             result = self._stopped(job, job_id, _Stop("failed", e.reason, True))
         except (gitops.GitOpsError, PathError) as e:
             result = self._stopped(job, job_id, _Stop("failed", e.reason, False))
+        except asyncio.CancelledError:
+            # The caller gave up, but what the job spent still counts.
+            await self._record(job, task, self._stopped(job, job_id, _Stop("cancelled", "the request was cancelled")),
+                               args_chars)
+            raise
         except Exception as e:   # never let one job take the server down
             log.exception("job %s crashed", job_id)
             result = self._stopped(job, job_id, _Stop("failed", f"internal error: {type(e).__name__}: {e}", False))
-        if job.budget == "unbudgeted":
-            result["unbudgeted"] = True    # lease service was unreachable: only the local fallback limit applied
-        route = result["route"]
+        await self._record(job, task, result, args_chars)
+        return result
+
+    async def _record(self, job: _Job, task: str, result: dict[str, Any], args_chars: int) -> None:
+        """Say in the result how the shared limit was kept, then write the usage record."""
+        if job.lease and job.lease.lost:
+            job.budget = "lost"
+            result["lease_lost"] = True    # the slot may have gone to another job before this one ended
+        if job.budget in ("unbudgeted", "lost"):
+            result["unbudgeted"] = True    # not (or not all the time) under the shared limit
         record = build_record(
-            job_id=job_id, task=task, route=route, fallback_model=job.fallback_model, model=result.get("model"),
+            job_id=job.job_id, task=task, route=result["route"], fallback_model=job.fallback_model, model=result.get("model"),
             calls=job.calls, rounds=job.rounds, successful_draft=job.successful_draft,
             cf=self.cfg.telemetry.counterfactual, prices=self.telemetry.prices, flags=job.flags,
             files=job.files, args_chars=args_chars, result_chars=len(json.dumps(result)),
             critic=result.get("critic"), budget=job.budget)
-        await self.telemetry.emit(record)
-        return result
+        with anyio.CancelScope(shield=True):    # a cancelled request would cancel this too; the sinks have time limits
+            await self.telemetry.emit(record)
 
     # ------------------------------------------------------------------ results
     def _stopped(self, job: _Job, job_id: str, s: _Stop) -> dict[str, Any]:
@@ -295,12 +310,14 @@ class Pipeline:
         try:
             async with self.leases.hold(job_id=job_id, task=task, groups=draft_models, est_tokens=est_tokens,
                                         **self.telemetry.labels()) as lease:
+                job.lease = lease
                 job.budget = None if lease.mode == "off" else lease.mode
                 if lease.group in draft_models:     # the service pinned a group: try it first
                     draft_models = [lease.group, *(m for m in draft_models if m != lease.group)]
                 errors: list[str] | None = None
                 for rnd in range(1, pc.max_rounds + 1):
                     job.rounds = rnd
+                    self._check_lease(lease)
                     msgs = build_draft_messages(task=task, brief=brief, allowed_paths=allowed, context=context,
                                                 targets=originals, errors=errors)
                     model, res = await self._llm(job, "draft", task, draft_models, msgs, max_wait_s,
@@ -332,6 +349,7 @@ class Pipeline:
                     if changes and not pc.critic_enabled:
                         job.critic = "off"
                     if changes and pc.critic_enabled:
+                        self._check_lease(lease)
                         issues_or_note = await self._critic(job, task, brief, context, changes, max_wait_s)
                         if isinstance(issues_or_note, str):
                             job.critic, job.critic_note = "skipped", issues_or_note
@@ -354,6 +372,13 @@ class Pipeline:
 
         except LeaseBusy as lb:
             raise _Stop("busy", lb.reason, best_est_wait_s=lb.retry_after_s) from None
+        except LeaseRejected as lr:
+            raise _Stop("failed", lr.reason, False) from None
+
+    @staticmethod
+    def _check_lease(lease: LeaseHandle) -> None:
+        if lease.rejected:
+            raise lease.rejected
 
     async def _critic(self, job: _Job, task: str, brief: str, context: dict[str, str],
                       changes: dict[str, tuple[str | None, str]], max_wait_s: float | None) -> list[dict] | str:
@@ -393,8 +418,10 @@ class Pipeline:
                 text = "".join(file_patch(p, raw(p, o), raw(p, n)) for p, (o, n) in changes.items())
                 patch_path = await asyncio.to_thread(gitops.write_patch, root, job_id, text)
             else:
-                await asyncio.to_thread(gitops.apply_write, root, {p: n for p, (_o, n) in changes.items()}, allowed,
-                                        formats, before)
+                # Shielded: a cancelled wait would leave the thread writing after the file is free again.
+                with anyio.CancelScope(shield=True):
+                    await asyncio.to_thread(gitops.apply_write, root, {p: n for p, (_o, n) in changes.items()}, allowed,
+                                            formats, before)
             diffstat = gitops.diffstat(changes)
         else:
             diffstat = "no changes"

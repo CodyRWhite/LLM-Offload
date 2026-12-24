@@ -81,7 +81,9 @@ class FakeLeaseService:
         self.granted: list[dict] = []          # request bodies of granted leases
         self.requests: list[Any] = []
         self.released: list[str] = []
-        self.mode = "ok"                       # ok | down | error | garbage | auth
+        self.mode = "ok"                       # ok | down | error | garbage | auth | forbidden
+        self.renewed: list[str] = []
+        self.ttl_s: float | None = None        # lifetime to grant instead of the one asked for
         self.pin: str | None = None
         self._n = itertools.count(1)
 
@@ -91,8 +93,8 @@ class FakeLeaseService:
             raise httpx.ConnectError("down", request=request)
         if self.mode == "error":
             return httpx.Response(503, text="maintenance")
-        if self.mode == "auth":
-            return httpx.Response(401, json={"error": "bad token"})
+        if self.mode in ("auth", "forbidden"):
+            return httpx.Response(401 if self.mode == "auth" else 403, json={"error": "bad token"})
         path, method = request.url.path, request.method
         if method == "POST" and path == "/offload/leases":
             if self.mode == "garbage":
@@ -103,10 +105,16 @@ class FakeLeaseService:
             lid = f"lease-{next(self._n)}"
             self.leases[lid] = body
             self.granted.append(body)
-            out: dict[str, Any] = {"lease_id": lid, "ttl_s": body.get("ttl_s", 600)}
+            out: dict[str, Any] = {"lease_id": lid, "ttl_s": self.ttl_s or body.get("ttl_s", 600)}
             if self.pin:
                 out["group"] = self.pin
             return httpx.Response(201, json=out)
+        if method == "POST" and path.endswith(":renew"):
+            lid = path.rsplit("/", 1)[1].removesuffix(":renew")
+            if lid not in self.leases:
+                return httpx.Response(404, json={"error": {"code": "not_found"}})
+            self.renewed.append(lid)
+            return httpx.Response(200, json={"lease_id": lid, "ttl_s": self.ttl_s or json.loads(request.content)["ttl_s"]})
         if method == "DELETE" and path.startswith("/offload/leases/"):
             lid = path.rsplit("/", 1)[1]
             self.released.append(lid)

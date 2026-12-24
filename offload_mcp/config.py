@@ -141,7 +141,8 @@ class LeaseCfg(BaseModel):
     url: str | None = None
     token_env: str | None = None       # NAME of the env var holding a bearer token (never the token)
     timeout_s: float = 3.0
-    ttl_s: int = 600                   # lease lifetime requested; must outlast the longest job
+    ttl_s: int = Field(600, ge=1)      # lease lifetime requested; renewed every third of it while a job runs
+    required: bool = False             # true: no lease, no job (busy), also when the service cannot be used
     fallback_slots: int = 1            # local concurrent jobs per process when the service is unreachable
     unreachable_backoff_s: float = 30.0   # after a failed call, skip the service this long
 
