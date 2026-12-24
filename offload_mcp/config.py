@@ -114,6 +114,7 @@ class SinkCfg(BaseModel):
     path: str | None = None            # jsonl
     url: str | None = None             # http
     timeout_s: float = 3.0
+    token_env: str | None = None       # http: NAME of the env var holding a bearer token (never the token)
 
 
 class CounterfactualCfg(BaseModel):
@@ -129,6 +130,10 @@ class TelemetryCfg(BaseModel):
         default_factory=lambda: [SinkCfg(type="jsonl", path=".offload/telemetry.jsonl")]
     )
     prices_path: str = "prices.yaml"   # relative to the config file
+    # Optional labels, names only (letters, digits and . _ : @ / + -, up to 64 characters). Without
+    # them the OFFLOAD_PROJECT / OFFLOAD_SESSION environment variables are used.
+    project: str | None = None
+    session: str | None = None
     counterfactual: CounterfactualCfg = Field(default_factory=CounterfactualCfg)
 
 
