@@ -10,16 +10,28 @@ works. The client is `offload_mcp/lease.py`, and `tests/fakes.py` has a fake ser
 ## Client behaviour
 
 1. After the files are read and the model groups that fit the job are chosen, and before the first
-   model call, the job asks for a lease. One lease per job, not per model call.
-2. Granted: the job runs. The lease is released when the job ends, whatever the outcome (done,
-   busy, failed, or an error).
+   model call, the job asks for a lease. One lease per job, not per model call. It covers the draft
+   calls. **Critic calls are outside the lease**: they are short, and may go to another group.
+2. Granted: the job runs, on the granted `group` and on no other. If that group turns out to be busy
+   or broken, the job ends (`busy` or `failed`) instead of using a server it holds no slot on. The
+   lease is released when the job ends, whatever the outcome (done, busy, failed, an error, or a
+   request that the caller cancelled).
 3. `429` or `409`: no capacity. The job returns `status: busy` at once (with `best_est_wait_s` set from
    `retry_after_s` when given). The caller should use a cloud subagent and not wait.
-4. The service is unusable (connection error, timeout, any other status such as 401/403/5xx, or a body
-   that is not a valid grant): the job still runs, but under a local limit of `lease.fallback_slots`
+4. `401` or `403`: the token was not accepted, for example because the owner revoked it. The job fails
+   with a clear reason and is not retryable. It does not fall back to the local limit.
+5. The service is unusable (connection error, timeout, any other status such as 5xx, or a body
+   that is not a valid grant, also one for a group that was not asked for): the job still runs, but under a local limit of `lease.fallback_slots`
    (default 1) concurrent jobs per process, and is marked `unbudgeted: true` in the result and
    `"budget": "unbudgeted"` in telemetry. If that local slot is taken the job returns `busy`.
-5. After a failed call the client does not ask the service again for `lease.unreachable_backoff_s`
+   With `lease.required: true` the job returns `busy` instead: no lease, no job.
+6. While the job runs, the client renews the lease every third of its lifetime. A failed call is
+   tried again at the next third.
+7. The lease is lost when a renewal gets `404`, or when none has worked for a whole lifetime. The job
+   goes on, because its work is already on a server, but the result says `lease_lost: true` and
+   `unbudgeted: true`, and telemetry says `"budget": "lost"`. A `401` or `403` stops the job before its
+   next model call.
+8. After a failed call the client does not ask the service again for `lease.unreachable_backoff_s`
    (default 30 s) and uses the local limit directly.
 
 No lease is requested when `lease.url` is not set (the default).
@@ -48,18 +60,35 @@ Request, JSON:
 }
 ```
 
-- `groups`: the model groups that can take this job (size already checked), in preference order.
+- `groups`: the model groups that can take this job, in preference order. Groups whose context window
+  or file limit is too small for it are left out, and so are groups that this process would not use
+  right now (at their concurrency limit, or too slow for the job's wait limit).
 - `est_tokens`: rough prompt plus output size.
-- `ttl_s`: lifetime asked for. It must be longer than the longest job; there is no renewal call yet.
+- `ttl_s`: lifetime asked for (default 600). It does not have to outlast the job, because the client
+  renews it.
 - `project`, `session`: labels (names only), or `null`.
 
 Responses:
 
 | Status | Body | Meaning |
 |---|---|---|
-| `201` (or `200`) | `{"lease_id": "...", "ttl_s": 600, "group": "medium"}` | Granted. `group` is optional; if it is one of `groups`, the job tries it first (the others stay as fallbacks). |
+| `201` (or `200`) | `{"lease_id": "...", "ttl_s": 600, "group": "medium"}` | Granted. `ttl_s` may be less than what was asked for; the client goes by the answer. `group` is optional and must be one of `groups`; the job then runs there and nowhere else. Without it the job may use any of `groups`. |
 | `429` (or `409`) | `{"status": "busy", "reason": "...", "retry_after_s": 20}` | No capacity. `reason` and `retry_after_s` are optional. |
+| `401`, `403` | any | The token is not accepted. The job fails. |
 | anything else | any | Treated as "service unusable" (see above). |
+
+### `POST {url}/offload/leases/{lease_id}:renew`
+
+Request: `{"ttl_s": 600}`. The new lifetime counts from now.
+
+| Status | Body | Meaning |
+|---|---|---|
+| `200` | `{"lease_id": "...", "ttl_s": 600}` | Renewed. The client goes by `ttl_s` if it is there. |
+| `404` | any | The lease has ended. The client marks the job as `lease_lost`. |
+| `401`, `403` | any | The token is not accepted any more. The job stops. |
+| anything else | any | Tried again, until the lifetime has passed. |
+
+A service without this call makes every job that lasts longer than a third of `ttl_s` say `lease_lost`.
 
 ### `DELETE {url}/offload/leases/{lease_id}`
 
@@ -74,5 +103,4 @@ hold capacity forever.
 
 ## Not covered yet
 
-Renewal of long jobs, and any payload with prompts or file contents: the service only ever sees names
-and counts.
+Any payload with prompts or file contents: the service only ever sees names and counts.

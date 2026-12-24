@@ -168,8 +168,8 @@ class TelemetryCfg(BaseModel):
         default_factory=lambda: [SinkCfg(type="jsonl", path=".offload/telemetry.jsonl")]
     )
     prices_path: str = "prices.yaml"   # relative to the config file
-    # Optional labels, names only (letters, digits and . _ : @ / + -, up to 64 characters). Without
-    # them the OFFLOAD_PROJECT / OFFLOAD_SESSION environment variables are used.
+    # Optional labels: ordinary names, also with spaces and accents, up to 100 characters, no paths
+    # (telemetry.clean_label). Without them the OFFLOAD_PROJECT / OFFLOAD_SESSION environment variables are used.
     project: str | None = None
     session: str | None = None
     counterfactual: CounterfactualCfg = Field(default_factory=CounterfactualCfg)

@@ -46,7 +46,9 @@ router:
   route: list                           # "list": try fitting groups in the order above; "smallest_fit": smallest context first
   chars_per_token: 3.5                  # to estimate whether a job fits a group's context
   context_reserve_tokens: 1500          # headroom for the system prompt and a model's thinking
-  expected_tokens:                      # expected output tokens per call type (for est_wait_s)
+  min_sample_tokens: 200                # shorter replies do not change the learned speed (they mostly measure prompt reading)
+  relearn_after_s: 300                  # a learned speed that keeps a group out is forgotten after this long
+  expected_tokens:                      # expected output tokens per call type (for est_wait_s); the critic's is an upper limit
     docs: 3000
     code: 3000
     critic: 800
@@ -54,12 +56,14 @@ router:
   #                                     # (estimated wait 0) and its speed is learned from the first reply
 
 # Optional shared limit across sessions (docs/LEASE-API.md). Off unless url is set. If the service
-# cannot be reached, jobs run under a local limit of fallback_slots and are marked unbudgeted.
+# cannot be reached, jobs run under a local limit of fallback_slots and are marked unbudgeted. A token
+# that the service rejects (401, 403) stops the job.
 # lease:
 #   url: "http://portal.example:8080"
 #   token_env: OFFLOAD_LEASE_TOKEN      # NAME of the env var holding a bearer token
 #   timeout_s: 3
-#   ttl_s: 600                          # must be longer than your longest job
+#   ttl_s: 600                          # renewed every third of this while a job runs
+#   required: false                     # true: jobs return busy when the service cannot be used
 #   fallback_slots: 1
 #   unreachable_backoff_s: 30
 
@@ -73,6 +77,8 @@ pipeline:
   # itself, so Claude's own read rules do not apply). Built-in list: .env*, *.pem, *.key, id_rsa*,
   # secrets/, .ssh/, .aws/, credentials*, *.tfstate and similar (see DEFAULT_DENY_PATHS in config.py);
   # *.example / *.sample / *.template files are exempt. Symlinks and ".." are resolved before matching.
+  # Git-ignored files are never edited. As context they are refused too, unless allow_ignored_context is true.
+  allow_ignored_context: false
   deny_paths: []                        # patterns to ADD to the built-in list, e.g. ["internal/*", "*.sqlite"]
   deny_defaults: true                   # false switches the built-in list off (not recommended)
   max_flagged: 30                       # cap on flagged[] in the tool result
@@ -100,7 +106,8 @@ telemetry:
   # session: my-session
   sinks:
     # Appends are locked, so several processes may share one file.
-    - {type: jsonl, path: ".offload/telemetry.jsonl"}      # relative to this file's directory
+    - {type: jsonl, path: ".offload/telemetry.jsonl"}      # relative to this file's directory;
+                                                            # in a container that folder is often read-only: use a writable mount
     # - {type: http, url: "https://metrics.example/offload", timeout_s: 3, token_env: OFFLOAD_TELEMETRY_TOKEN}
   # Dollar fields are a convenience estimate. The authoritative cost calculation is the orchestrator's
   # nightly job, from these records plus LiteLLM spend logs, joined on job_id.
