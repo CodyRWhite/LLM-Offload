@@ -43,6 +43,8 @@ class _Job:
     successful_draft: CallStat | None = None
     flags: int = 0
     files: int = 0
+    critic: str = "none"          # ran | skipped | off | none (no changes to review)
+    critic_note: str = ""
 
     @property
     def node(self) -> str | None:
@@ -101,7 +103,8 @@ class Pipeline:
             job_id=job_id, task=task, route=route, fallback_model=job.fallback_model, model=result.get("model"),
             calls=job.calls, rounds=job.rounds, successful_draft=job.successful_draft,
             cf=self.cfg.telemetry.counterfactual, prices=self.telemetry.prices, flags=job.flags,
-            files=job.files, args_chars=args_chars, result_chars=len(json.dumps(result)))
+            files=job.files, args_chars=args_chars, result_chars=len(json.dumps(result)),
+            critic=result.get("critic"))
         await self.telemetry.emit(record)
         return result
 
@@ -240,11 +243,15 @@ class Pipeline:
             changes = {p: (originals[p], t) for p, t in files.items() if originals[p] != t}
             issues: list[dict] = []
             extra: list[tuple[str, str]] = []
+            if changes and not pc.critic_enabled:
+                job.critic = "off"
             if changes and pc.critic_enabled:
                 issues_or_note = await self._critic(job, task, brief, context, changes, max_wait_s)
                 if isinstance(issues_or_note, str):
+                    job.critic, job.critic_note = "skipped", issues_or_note
                     extra.append((next(iter(changes)), issues_or_note))
                 else:
+                    job.critic = "ran"
                     issues = issues_or_note
                     high = [i for i in issues if i["severity"] == "high"]
                     if high:
@@ -302,8 +309,14 @@ class Pipeline:
             "status": "done", "job_id": job_id, "route": "local", "fallback_model": job.fallback_model,
             "node": job.node, "model": job.model,
             "summary": summary, "diffstat": diffstat, "flagged": flags[:pc.max_flagged],
-            "patch_path": patch_path, "rounds": job.rounds,
+            "patch_path": patch_path, "rounds": job.rounds, "critic": job.critic,
         }
+        if job.critic == "skipped":
+            # The job did succeed, but nothing machine-reviewed the diff: say so loudly.
+            result["critic_skipped"] = True
+            result["warning"] = ("CRITIC SKIPPED: " + job.critic_note + ". The flagged list is incomplete; "
+                                 "read the full diff, not only the flagged hunks.")[:400]
+            result["summary"] = "[CRITIC SKIPPED - read the full diff] " + summary
         if len(flags) > pc.max_flagged:
             result["flagged_truncated"] = len(flags) - pc.max_flagged
         return result

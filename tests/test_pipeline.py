@@ -365,3 +365,43 @@ def test_5xx_then_503_is_busy(repo, tmp_path):
     cfg, p = build(tmp_path, node)
     res = go(p, repo)
     assert res["status"] == "busy" and p.router.in_cooldown()
+
+
+# ---- a skipped critic must be impossible to miss ----
+def test_critic_out_of_capacity_is_prominent_in_the_result_and_telemetry(repo, tmp_path):
+    node = FakeGateway()
+    node.status_by_model = {"qwen3:32b": 503}
+    node.responses = [GOOD]
+    cfg, p = build(tmp_path, node)
+    res = go(p, repo)
+    assert res["status"] == "done"
+    assert res["critic"] == "skipped" and res["critic_skipped"] is True
+    assert res["summary"].startswith("[CRITIC SKIPPED")
+    assert "full diff" in res["warning"].lower() and "503" in res["warning"]
+    assert any("critic skipped" in f["reason"] for f in res["flagged"])
+    (rec,) = records(tmp_path)
+    assert rec["critic"] == "skipped"
+
+
+def test_unparsable_critic_output_counts_as_skipped(repo, tmp_path):
+    node = FakeGateway()
+    node.responses = [GOOD, "I think it looks fine."]
+    cfg, p = build(tmp_path, node)
+    res = go(p, repo)
+    assert res["status"] == "done" and res["critic_skipped"] is True
+    assert "not valid JSON" in res["warning"]
+
+
+def test_normal_and_disabled_critic_are_not_alarming(repo, tmp_path):
+    node = FakeGateway()
+    node.responses = [GOOD, "[]"]
+    cfg, p = build(tmp_path, node)
+    res = go(p, repo)
+    assert res["critic"] == "ran" and "critic_skipped" not in res and "warning" not in res
+    assert not res["summary"].startswith("[")
+    git(repo, "checkout", "--", "docs/a.md")
+    node2 = FakeGateway()
+    node2.responses = [GOOD]
+    cfg, p2 = build(tmp_path, node2, pipeline={"critic_enabled": False})
+    res2 = go(p2, repo, job_id="nocritic")
+    assert res2["critic"] == "off" and "critic_skipped" not in res2
