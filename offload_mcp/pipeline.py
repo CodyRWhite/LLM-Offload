@@ -19,7 +19,7 @@ from .backend import (BackendError, BusyError, CallMeta, ChatResult, ContextTooL
 from .config import Config
 from .flags import compute_flags, file_patch
 from .lease import LeaseBusy, LeaseClient, LeaseHandle, LeaseRejected
-from .parse import parse_draft, parse_issues
+from .parse import has_markers, parse_draft, parse_issues
 from .paths import PathError, canonical_path
 from .prompts import build_critic_messages, build_draft_messages, issues_to_errors
 from .router import NoCapacityError, Router
@@ -302,6 +302,10 @@ class Pipeline:
             return origs, ctx, fmts
 
         originals, context, formats = await asyncio.to_thread(load)
+        marked = [p for p, t in originals.items() if t and has_markers(t)]
+        if marked:
+            raise _Stop("failed", "the file contains the markers (<<<FILE ...>>>, <<<END>>>) that separate files in a model's "
+                        "answer, so it cannot be edited here; use a cloud subagent: " + ", ".join(marked[:5]), False)
         file_bytes = max((len(t.encode("utf-8")) for t in [*(o for o in originals.values() if o), *context.values()]),
                          default=0)
         target_tokens = sum(len(o) for o in originals.values() if o) / self.cfg.router.chars_per_token
