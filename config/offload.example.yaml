@@ -14,9 +14,26 @@ gateway:                                # the LiteLLM proxy: offload-mcp never t
 
 models:                                 # preference lists per task, best first: LiteLLM model GROUP names (model_name in the gateway's model_list)
   draft:
-    docs: ["qwen3-coder-next", "qwen3-coder:30b"]
-    code: ["qwen3-coder-next", "qwen3-coder:30b"]
-  critic: ["qwen3:32b"]                 # dense, slow: critic only
+    docs: ["small", "medium", "large"]
+    code: ["large", "medium"]
+  critic: ["medium"]                    # a different model from the one that wrote the draft, if you can
+
+# One entry per model group, describing that server class. Everything is optional; a group left out,
+# or a field left out, means "no limit" / "learn it", which is how older configs worked.
+groups:
+  small:
+    context_tokens: 8192                # the context window the server really runs with (prompt + output)
+    max_file_bytes: 16384               # largest file this group is given (default: pipeline.max_file_bytes)
+    concurrency: 1                      # concurrent calls its server can take
+    # tps: 25                           # optional seed tokens/sec; without it the speed is learned from the first reply
+  medium:
+    context_tokens: 16384
+    max_file_bytes: 40960
+    concurrency: 2
+  large:
+    context_tokens: 32768
+    max_file_bytes: 204800
+    concurrency: 2
 
 router:
   max_agent_slots: 4                    # concurrent gateway calls per offload-mcp process; the rest is headroom for humans
@@ -24,23 +41,46 @@ router:
   queue_wait_s: 0                       # >0: poll for a free slot this long before returning busy
   poll_interval_s: 2
   cooldown_s: 30                        # after a 429/503/connection error, new jobs return busy immediately for this long
+                                        # (a longer Retry-After from the gateway wins, capped at 300 s)
   ewma_alpha: 0.3                       # weight of the newest tokens/sec sample
-  expected_tokens:                      # expected output tokens per call type (for est_wait_s)
+  route: list                           # "list": try fitting groups in the order above; "smallest_fit": smallest context first
+  chars_per_token: 3.5                  # to estimate whether a job fits a group's context
+  context_reserve_tokens: 1500          # headroom for the system prompt and a model's thinking
+  min_sample_tokens: 200                # shorter replies do not change the learned speed (they mostly measure prompt reading)
+  relearn_after_s: 300                  # a learned speed that keeps a group out is forgotten after this long
+  expected_tokens:                      # expected output tokens per call type (for est_wait_s); the critic's is an upper limit
     docs: 3000
     code: 3000
     critic: 800
-  default_tps:                          # seed tokens/sec per model group until the EWMA learns real values
-    "qwen3-coder-next": 40
-    "qwen3-coder:30b": 35
-    "qwen3:32b": 8
-  default_tps_fallback: 20
+  # default_tps: {small: 25}            # old style seeds still work; a group with no known speed starts usable
+  #                                     # (estimated wait 0) and its speed is learned from the first reply
+
+# Optional shared limit across sessions (docs/LEASE-API.md). Off unless url is set. If the service
+# cannot be reached, jobs run under a local limit of fallback_slots and are marked unbudgeted. A token
+# that the service rejects (401, 403) stops the job.
+# lease:
+#   url: "http://portal.example:8080"
+#   token_env: OFFLOAD_LEASE_TOKEN      # NAME of the env var holding a bearer token
+#   timeout_s: 3
+#   ttl_s: 600                          # renewed every third of this while a job runs
+#   required: false                     # true: jobs return busy when the service cannot be used
+#   fallback_slots: 1
+#   unreachable_backoff_s: 30
 
 pipeline:
   max_rounds: 3                         # draft rounds (hard errors / high-severity critic issues retry)
   max_file_bytes: 204800                # refuse larger files (and binary files)
   critic_enabled: true
   shrink_threshold: 0.6                 # docs: hard error if a file shrinks by more than 60 %
-  protected_branches: [main, integration]
+  protected_branches: [main, integration]   # exact names or patterns, e.g. "release/*"
+  # Files that are never read or sent to a model, in paths or context_paths (this server reads files
+  # itself, so Claude's own read rules do not apply). Built-in list: .env*, *.pem, *.key, id_rsa*,
+  # secrets/, .ssh/, .aws/, credentials*, *.tfstate and similar (see DEFAULT_DENY_PATHS in config.py);
+  # *.example / *.sample / *.template files are exempt. Symlinks and ".." are resolved before matching.
+  # Git-ignored files are never edited. As context they are refused too, unless allow_ignored_context is true.
+  allow_ignored_context: false
+  deny_paths: []                        # patterns to ADD to the built-in list, e.g. ["internal/*", "*.sqlite"]
+  deny_defaults: true                   # false switches the built-in list off (not recommended)
   max_flagged: 30                       # cap on flagged[] in the tool result
   max_summary_chars: 300
   help_timeout_s: 5
@@ -62,9 +102,13 @@ pipeline:
 
 telemetry:
   prices_path: prices.yaml              # relative to this file; see prices.example.yaml
+  # project: my-project                 # optional labels, names only (or env OFFLOAD_PROJECT / OFFLOAD_SESSION)
+  # session: my-session
   sinks:
-    - {type: jsonl, path: ".offload/telemetry.jsonl"}      # relative to this file's directory
-    # - {type: http, url: "http://metrics.example/offload", timeout_s: 3}
+    # Appends are locked, so several processes may share one file.
+    - {type: jsonl, path: ".offload/telemetry.jsonl"}      # relative to this file's directory;
+                                                            # in a container that folder is often read-only: use a writable mount
+    # - {type: http, url: "https://metrics.example/offload", timeout_s: 3, token_env: OFFLOAD_TELEMETRY_TOKEN}
   # Dollar fields are a convenience estimate. The authoritative cost calculation is the orchestrator's
   # nightly job, from these records plus LiteLLM spend logs, joined on job_id.
   counterfactual:                       # what a cloud subagent would have spent on the successful draft

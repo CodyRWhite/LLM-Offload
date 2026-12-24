@@ -34,7 +34,7 @@ def test_usage_and_headers_parsed():
     gw.responses = ["hello"]
     r = chat(gw)
     assert (r.text, r.prompt_tokens, r.completion_tokens) == ("hello", 500, 100)
-    assert (r.node, r.model_id, r.duration_ms, r.call_id) == ("dgx1", "mid-qwen3-coder-next", 2000.0, "call-1")
+    assert (r.node, r.model_id, r.duration_ms, r.call_id) == ("node-a", "mid-qwen3-coder-next", 2000.0, "call-1")
     payload = gw.chat_calls[0]
     assert payload["model"] == "qwen3-coder-next" and payload["stream"] is False
     assert payload["messages"] == MSGS
@@ -70,8 +70,8 @@ def test_missing_headers_are_none_and_node_is_host_only():
     r = chat(gw)
     assert (r.node, r.model_id, r.duration_ms, r.call_id) == (None, None, None, None)
     gw2 = FakeGateway()
-    gw2.nodes = ["dgx9.lan:11434"]          # no scheme
-    assert chat(gw2).node == "dgx9.lan"
+    gw2.nodes = ["node-z.example:11434"]          # no scheme
+    assert chat(gw2).node == "node-z.example"
 
 
 def test_missing_usage_gives_nulls_and_warns(caplog):

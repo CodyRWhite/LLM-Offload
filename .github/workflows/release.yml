@@ -94,7 +94,7 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=raw,value=latest
-      # amd64 for workstations, arm64 for DGX Spark / Apple silicon hosts
+      # amd64 for workstations, arm64 for ARM servers / Apple silicon hosts
       - uses: docker/build-push-action@v6
         with:
           context: .

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, Field
@@ -28,6 +28,24 @@ DEFAULT_FLAG_PATTERNS = [
 ]
 
 
+# Files the server itself would otherwise read and send to a model. Claude's own read
+# restrictions do not apply to this process, so it carries its own deny-list. Patterns are
+# case-insensitive globs matched against every path component (a pattern containing "/" is
+# matched against the whole relative path and each of its leading folders).
+DEFAULT_DENY_PATHS = [
+    ".env", ".env.*", "*.env",
+    "*.pem", "*.key", "*.p12", "*.pfx", "*.jks", "*.keystore", "*.kdbx",
+    "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*",
+    ".netrc", "_netrc", ".npmrc", ".pypirc", ".pgpass", ".git-credentials", ".htpasswd",
+    "credentials", "credentials.*", "service-account*.json", "service_account*.json",
+    "*.tfstate", "*.tfstate.*", "*.tfvars",
+    "secret", "secrets", ".secrets", "secret.*", "secrets.*", "*.secret", "*.secrets",
+    ".ssh", ".aws", ".gnupg", ".kube", ".docker",
+]
+# Template files that carry no secrets, exempt from the patterns above.
+DENY_EXEMPT_SUFFIXES = (".example", ".sample", ".template", ".dist")
+
+
 class ModelsCfg(BaseModel):
     # Preference lists, best first. Entries are LiteLLM model group names (the `model_name`
     # values in the gateway's model_list), not Ollama tags.
@@ -38,6 +56,18 @@ class ModelsCfg(BaseModel):
         }
     )
     critic: list[str] = Field(default_factory=lambda: ["qwen3:32b"])
+
+
+class GroupCfg(BaseModel):
+    """One named LiteLLM model group, i.e. one pool member (or class of members) with its own size.
+
+    Every field is optional; a group that is not listed, or a field left out, means "no limit" or
+    "learn it", which is how older configs behaved."""
+
+    context_tokens: int | None = None    # context window the server really runs with (prompt + output)
+    max_file_bytes: int | None = None    # largest file this group is given (default: pipeline.max_file_bytes)
+    concurrency: int | None = None       # concurrent calls this group's servers can take
+    tps: float | None = None             # seed tokens/sec until real responses refine it
 
 
 class GatewayCfg(BaseModel):
@@ -59,13 +89,26 @@ class RouterCfg(BaseModel):
     poll_interval_s: float = 2.0
     cooldown_s: float = 30.0           # after a 429/503/connection error, new jobs return busy at once
     ewma_alpha: float = 0.3
-    # Expected output tokens per call type, used for est_wait_s.
+    # A reply shorter than this says little about speed (most of its time is prompt reading or model
+    # loading), so it does not change the learned tokens/sec.
+    min_sample_tokens: int = 200
+    # A learned speed that keeps a group out is forgotten this long after it was measured, so the
+    # group gets another chance.
+    relearn_after_s: float = 300.0
+    # Expected output tokens per call type, used for est_wait_s. For the critic this is the most it
+    # is expected to write; the estimate uses what its replies really were when they are shorter.
     expected_tokens: dict[str, float] = Field(
         default_factory=lambda: {"docs": 3000.0, "code": 3000.0, "critic": 800.0}
     )
-    # Seed tokens/sec per model group until real responses refine the EWMA.
+    # Seed tokens/sec per model group until real responses refine the EWMA. A group with no seed
+    # starts usable (estimated wait 0) and its speed is learned from the first response.
     default_tps: dict[str, float] = Field(default_factory=dict)
-    default_tps_fallback: float = 20.0
+    default_tps_fallback: float | None = None   # optional seed for every group not listed above
+    # Order in which the groups that fit a job are tried: "list" = as written in models.*,
+    # "smallest_fit" = smallest context first, so small jobs leave the big servers free.
+    route: Literal["list", "smallest_fit"] = "list"
+    chars_per_token: float = 3.5       # to estimate prompt/output size from text
+    context_reserve_tokens: int = 1500 # headroom for the system prompt and a model's thinking
 
 
 class PipelineCfg(BaseModel):
@@ -73,7 +116,14 @@ class PipelineCfg(BaseModel):
     max_file_bytes: int = 200 * 1024
     critic_enabled: bool = True
     shrink_threshold: float = 0.6      # docs: hard error if a file shrinks by more than this fraction
+    # Exact branch names or glob patterns such as "release/*".
     protected_branches: list[str] = Field(default_factory=lambda: ["main", "integration"])
+    # Sensitive-path deny-list, applied to `paths` and `context_paths`. deny_paths adds to the
+    # built-in list; deny_defaults: false switches the built-in list off.
+    deny_paths: list[str] = Field(default_factory=list)
+    deny_defaults: bool = True
+    # Files that git ignores are never targets. As context they are refused too, unless this is on.
+    allow_ignored_context: bool = False
     flag_patterns: list[str] = Field(default_factory=lambda: list(DEFAULT_FLAG_PATTERNS))
     max_flagged: int = 30
     max_summary_chars: int = 300
@@ -81,12 +131,28 @@ class PipelineCfg(BaseModel):
     allowlisted_commands: list[str] = Field(default_factory=list)
     help_timeout_s: float = 5.0
 
+    def deny_list(self) -> list[str]:
+        return ([*DEFAULT_DENY_PATHS] if self.deny_defaults else []) + list(self.deny_paths)
+
+
+class LeaseCfg(BaseModel):
+    """Optional shared capacity limit across sessions (see docs/LEASE-API.md). Off unless url is set."""
+
+    url: str | None = None
+    token_env: str | None = None       # NAME of the env var holding a bearer token (never the token)
+    timeout_s: float = 3.0
+    ttl_s: int = Field(600, ge=1)      # lease lifetime requested; renewed every third of it while a job runs
+    required: bool = False             # true: no lease, no job (busy), also when the service cannot be used
+    fallback_slots: int = 1            # local concurrent jobs per process when the service is unreachable
+    unreachable_backoff_s: float = 30.0   # after a failed call, skip the service this long
+
 
 class SinkCfg(BaseModel):
     type: str                          # "jsonl" | "http"
     path: str | None = None            # jsonl
     url: str | None = None             # http
     timeout_s: float = 3.0
+    token_env: str | None = None       # http: NAME of the env var holding a bearer token (never the token)
 
 
 class CounterfactualCfg(BaseModel):
@@ -102,6 +168,10 @@ class TelemetryCfg(BaseModel):
         default_factory=lambda: [SinkCfg(type="jsonl", path=".offload/telemetry.jsonl")]
     )
     prices_path: str = "prices.yaml"   # relative to the config file
+    # Optional labels: ordinary names, also with spaces and accents, up to 100 characters, no paths
+    # (telemetry.clean_label). Without them the OFFLOAD_PROJECT / OFFLOAD_SESSION environment variables are used.
+    project: str | None = None
+    session: str | None = None
     counterfactual: CounterfactualCfg = Field(default_factory=CounterfactualCfg)
 
 
@@ -109,10 +179,19 @@ class Config(BaseModel):
     gateway: GatewayCfg = Field(default_factory=GatewayCfg)
     models: ModelsCfg = Field(default_factory=ModelsCfg)
     router: RouterCfg = Field(default_factory=RouterCfg)
+    lease: LeaseCfg = Field(default_factory=LeaseCfg)
+    groups: dict[str, GroupCfg] = Field(default_factory=dict)   # per model group: size, limits, speed seed
     pipeline: PipelineCfg = Field(default_factory=PipelineCfg)
     telemetry: TelemetryCfg = Field(default_factory=TelemetryCfg)
     # Filled by load_config: directory of the config file (for relative paths).
     base_dir: Path = Field(default_factory=Path.cwd, exclude=True)
+
+    def group(self, name: str) -> GroupCfg | None:
+        return self.groups.get(name)
+
+    def group_max_file_bytes(self, name: str) -> int:
+        g = self.groups.get(name)
+        return g.max_file_bytes if g and g.max_file_bytes else self.pipeline.max_file_bytes
 
     def resolve_path(self, p: str) -> Path:
         path = Path(p).expanduser()

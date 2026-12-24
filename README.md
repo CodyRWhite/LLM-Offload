@@ -18,25 +18,26 @@
 <!-- mcp-name: io.github.codyrwhite/llm-offload -->
 
 <p align="center">
-  <img src="docs/assets/architecture.svg" alt="Architecture: Claude orchestrator calls offload-mcp over stdio, which calls a LiteLLM gateway that load-balances three Ollama nodes; Open WebUI uses the same gateway" width="900">
+  <img src="docs/assets/architecture.svg" alt="Architecture: Claude orchestrator calls offload-mcp over stdio, which calls a LiteLLM gateway that sends each job to one of several model servers of different sizes; Open WebUI uses the same gateway" width="900">
 </p>
 
 ## Why
 
 Cloud tokens are expensive, and a lot of what an agent spends them on is routine: rewriting a README after a feature lands, updating docstrings, making a small, well-specified edit. That work does not need a frontier model. It needs a decent local one and someone checking the risky parts.
 
-`llm-offload` is an MCP server (`offload-mcp`) that hands that bounded work to local models you own, for example Qwen models on a few GPU boxes, through a [LiteLLM](https://github.com/BerriAI/litellm) proxy. The cloud model only plans the job and reviews the hunks the pipeline flagged. It passes file **paths, not contents**, so the tokens it spends stay small. Package name on PyPI is `llm-offload-mcp`, the import package is `offload_mcp`, and the command is `offload-mcp`.
+`llm-offload` is an MCP server (`offload-mcp`) that hands that bounded work to local models you own, for example Qwen models on two or three servers of different sizes, through a [LiteLLM](https://github.com/BerriAI/litellm) proxy. The cloud model only plans the job and reviews the hunks the pipeline flagged. It passes file **paths, not contents**, so the tokens it spends stay small. Package name on PyPI is `llm-offload-mcp`, the import package is `offload_mcp`, and the command is `offload-mcp`.
 
 ## Features
 
 - Three MCP tools: capacity check, edit, and a debug report.
-- Gateway-only: talks to a LiteLLM proxy (OpenAI-compatible API), never to the nodes. LiteLLM picks the node; every call is tagged so it shows up in LiteLLM's spend logs.
-- Capacity-aware admission control: a slot cap per process, a learned tokens/sec per model (EWMA) for wait estimates, a cooldown after the gateway says 429/503, and a model preference list per task.
+- Gateway-only: talks to a LiteLLM proxy (OpenAI-compatible API), never to the servers. LiteLLM picks the server inside a model group; every call is tagged so it shows up in LiteLLM's spend logs.
+- Capacity-aware admission control: a slot cap per process, named model groups for servers of different sizes (context size, largest file, concurrency and measured speed per group, jobs routed by size), a learned tokens/sec per group (EWMA) for wait estimates, a cooldown after the gateway says 429/503, and a model preference list per task. An optional lease service gives a limit shared across sessions.
 - Draft, deterministic validation, local critic, bounded retry, then flagging. Models return whole files and the server computes the diff itself.
 - Always flags what matters: code fences, shell commands, config blocks, hardware-sensitive patterns, every validator warning and critic issue.
-- Safe by construction: path allowlist, refuses `main`/`integration`, never commits or pushes, holds no Anthropic API key.
+- Safe by construction: path allowlist, a sensitive-path deny-list (`.env`, keys, secrets folders), no links and no git-ignored files, nothing written if a file changed meanwhile, refuses protected branches (`main`/`integration` or your own patterns), keeps line endings and BOMs, never commits or pushes, holds no Anthropic API key.
+- A `done` job whose critic could not run says so in the result (`critic_skipped`, `warning`): read the full diff then.
 - `busy` / `failed` results tell the orchestrator to fall back to a cloud subagent with the same brief.
-- Per-job telemetry (JSONL and/or webhook) with LiteLLM call IDs and a token-level counterfactual priced as the cloud model you pass as `fallback_model`.
+- Per-job telemetry (JSONL and/or webhook, optional project and session labels, bearer token for the webhook) with LiteLLM call IDs and a token-level counterfactual priced as the cloud model you pass as `fallback_model`.
 - stdio by default, `streamable-http` available. Docker image included.
 
 ## How it works
@@ -45,13 +46,13 @@ Cloud tokens are expensive, and a lot of what an agent spends them on is routine
   <img src="docs/assets/pipeline.svg" alt="Pipeline: Router, Draft, Validate, Critic with a retry loop, then Flag, Apply and the result" width="900">
 </p>
 
-1. **Router.** Admission control in front of the gateway. During a cooldown, or with all `max_agent_slots` in use, or when the estimated wait `(inflight + 1) * expected_tokens / tps` exceeds `max_wait_s`, the job returns `busy` immediately (optionally polling for `queue_wait_s` first). Otherwise it tries the task's first model group; on 429/503 it tries the next, and if all are busy it starts the cooldown and returns `busy`. LiteLLM chooses the node.
+1. **Router.** Admission control in front of the gateway. During a cooldown, or with all `max_agent_slots` in use, or when the estimated wait exceeds `max_wait_s`, the job returns `busy` immediately (optionally polling for `queue_wait_s` first). Groups whose context window or file limit is too small for the job are skipped. Otherwise it tries the task's first fitting group; on 429/503, or a 5xx from that group, it tries the next, and if all are busy it starts the cooldown and returns `busy`. A group whose speed is not known yet starts usable and is learned. Only replies of at least `min_sample_tokens` (200) count, because a short one mostly measures prompt reading. The wait is estimated for the job's own expected reply (about the size of its files), and one measured sample can make a group look faster than its seed but never slower: it takes two to take a group out. A learned speed that keeps a group out of `max_wait_s` with an empty queue is forgotten after `relearn_after_s` (5 minutes), so a slow moment cannot lock a group out for good; a caller's own smaller `max_wait_s` and `offload_status` never delete it. LiteLLM chooses the server inside a group.
 2. **Draft.** The local model gets the brief, context files and target files, and returns every changed file in full between `<<<FILE path>>>` / `<<<END>>>` markers. Whole files, because small models write broken diffs.
-3. **Validate.** Plain code, no LLM. Hard errors trigger a retry: file outside `paths`, unparsable output, unbalanced fences, `.py` failing `py_compile`, `.sh` failing `bash -n`, invalid JSON/YAML, a docs file shrinking by more than 60 percent. Soft findings (missing relative links, backticked paths that do not exist, unknown commands in code blocks) become flags.
+3. **Validate.** Plain code, no LLM. Hard errors trigger a retry: file outside `paths`, unparsable output, a file marker inside a file body, unbalanced fences, `.py` failing `py_compile`, `.sh` failing `bash -n`, invalid JSON/YAML, a docs file shrinking by more than 60 percent. Soft findings (missing relative links, backticked paths that do not exist, unknown commands in code blocks) become flags.
 4. **Critic.** A second, local pass reviews the diff against the context files and returns JSON issues. High severity sends the job back to Draft with the issues attached; the rest become flags.
 5. **Retry.** Up to `max_rounds` (default 3). Out of rounds means `failed` and nothing is written.
 6. **Flag.** Hunks touching code fences, shell commands or config blocks, or matching `flag_patterns`, plus all warnings and critic issues, are flagged as `{file, hunk, reason}`.
-7. **Apply.** `mode="write"` puts the edits in the working tree, uncommitted. `mode="patch"` writes `.offload/patches/<job_id>.patch` and leaves the tree alone.
+7. **Apply.** `mode="write"` puts the edits in the working tree, uncommitted. `mode="patch"` writes `.offload/patches/<job_id>.patch` and leaves the tree alone. Right before that, every target is compared with what was read at the start and the git checks run again. If anything changed, the job is `failed` (retryable) and nothing is written. Each file is written next to its target and renamed into place, all of them or none: files are replaced, not written in place, so a target without write permission or with other hard links is refused (`write` mode; a patch is still made), and extended attributes are copied to the new file where the platform allows.
 8. **Result.** `{summary, diffstat, flagged[]}` goes back to the orchestrator, which reads only the flagged hunks and commits.
 
 ## Quick start
@@ -132,15 +133,22 @@ Everything lives in one YAML file; relative paths resolve against the file's dir
 | `gateway` | `api_key_env` | Name of the env var holding the virtual key (default `LITELLM_API_KEY`). The key never goes in the file |
 | `gateway` | `end_user_id` | Sent as `x-litellm-end-user-id`; default `offload@<hostname>` |
 | `models` | `draft.docs`, `draft.code`, `critic` | Preference lists, best first. LiteLLM model group names (`model_name` in the gateway config) |
+| `groups` | `<name>.context_tokens`, `max_file_bytes`, `concurrency`, `tps` | Size and limits of each model group (one per server class). All optional; groups you leave out have no limits, as in older configs |
 | `router` | `max_agent_slots` | Concurrent gateway calls per offload-mcp process; the rest is headroom for humans |
 | `router` | `max_wait_s`, `queue_wait_s` | Busy threshold, and how long to poll for a free slot |
 | `router` | `cooldown_s` | After a 429/503 or connection error, new jobs return `busy` immediately for this long |
-| `router` | `expected_tokens`, `default_tps` | Inputs to the wait estimate; `default_tps` seeds tokens/sec until the EWMA learns real values |
+| `router` | `expected_tokens`, `default_tps` | Inputs to the wait estimate; `default_tps` (or `groups.<name>.tps`) seeds tokens/sec. With no seed a group starts usable and its speed is learned |
+| `router` | `min_sample_tokens`, `relearn_after_s` | Shortest reply that counts as a speed measurement, and when a learned speed that keeps a group out is forgotten |
+| `router` | `route`, `chars_per_token`, `context_reserve_tokens` | `route: smallest_fit` tries the smallest fitting group first (default `list` keeps your order); the other two size the fit estimate |
+| `lease` | `url`, `token_env`, `ttl_s`, `fallback_slots`, `required` | Optional shared limit across sessions ([docs/LEASE-API.md](docs/LEASE-API.md)). Off by default. `required: true` makes jobs `busy` when the service cannot be used, instead of running under the local limit |
 | `pipeline` | `max_rounds`, `critic_enabled` | Draft rounds; critic on/off |
-| `pipeline` | `protected_branches` | Default `[main, integration]`; jobs refuse to run there |
+| `pipeline` | `protected_branches` | Default `[main, integration]`; jobs refuse to run there. Names or patterns such as `release/*` |
+| `pipeline` | `deny_paths`, `deny_defaults` | Files never read or sent to a model (`paths` and `context_paths`). The built-in list is on by default; `deny_paths` adds to it |
+| `pipeline` | `allow_ignored_context` | Default `false`: git-ignored files are refused as context. As targets they are always refused |
 | `pipeline` | `flag_patterns` | Regexes always flagged for cloud review |
 | `pipeline` | `allowlisted_commands` | Only these get `<cmd> --help` run to check CLI flags. Empty by default |
-| `telemetry` | `sinks`, `prices_path`, `counterfactual` | Where records go, price table, savings model |
+| `telemetry` | `sinks`, `prices_path`, `counterfactual` | Where records go, price table, savings model. An `http` sink takes `token_env` (name of an env var holding a bearer token) |
+| `telemetry` | `project`, `session` | Optional labels (names only); also `OFFLOAD_PROJECT` / `OFFLOAD_SESSION` |
 
 <details>
 <summary>Full example config (config/offload.example.yaml)</summary>
@@ -153,9 +161,14 @@ gateway:
 
 models:
   draft:
-    docs: ["qwen3-coder-next", "qwen3-coder:30b"]
-    code: ["qwen3-coder-next", "qwen3-coder:30b"]
-  critic: ["qwen3:32b"]
+    docs: ["small", "medium", "large"]
+    code: ["large", "medium"]
+  critic: ["medium"]
+
+groups:                           # one per model group; every field optional
+  small:  {context_tokens: 8192,  max_file_bytes: 16384,  concurrency: 1}
+  medium: {context_tokens: 16384, max_file_bytes: 40960,  concurrency: 2}
+  large:  {context_tokens: 32768, max_file_bytes: 204800, concurrency: 2}
 
 router:
   max_agent_slots: 4
@@ -163,15 +176,15 @@ router:
   queue_wait_s: 0
   cooldown_s: 30
   expected_tokens: {docs: 3000, code: 3000, critic: 800}
-  default_tps: {"qwen3-coder-next": 40, "qwen3-coder:30b": 35, "qwen3:32b": 8}
-  default_tps_fallback: 20
+  # no default_tps needed: speeds are learned (seed with groups.<name>.tps or default_tps if you know them)
 
 pipeline:
   max_rounds: 3
   max_file_bytes: 204800
   critic_enabled: true
   shrink_threshold: 0.6
-  protected_branches: [main, integration]
+  protected_branches: [main, integration]   # or patterns such as "release/*"
+  deny_paths: []                  # added to the built-in secrets deny-list
   max_flagged: 30
   allowlisted_commands: []
   flag_patterns: ['\bfans?\b', '\bpwm\b', '\bfirmware\b', '\brollback\b', '\brm\s', '\bsudo\b']  # abbreviated
@@ -180,7 +193,7 @@ telemetry:
   prices_path: prices.yaml
   sinks:
     - {type: jsonl, path: ".offload/telemetry.jsonl"}
-    # - {type: http, url: "http://metrics.example/offload", timeout_s: 3}
+    # - {type: http, url: "https://metrics.example/offload", timeout_s: 3, token_env: OFFLOAD_TELEMETRY_TOKEN}
   counterfactual:                 # priced as each job's fallback_model
     orchestrator_model: sonnet
     tokenizer_factor: 1.0
@@ -197,13 +210,13 @@ The shipped file has more options and comments, including the complete `flag_pat
 
 | Tool | Parameters | Returns |
 |---|---|---|
-| `offload_status()` | none | `local_available`, `gateway_reachable`, `inflight`, `slots`, `cooldown_s`, and per model group `tps` and `est_wait_s`. Cheap; call when unsure |
-| `offload_edit(...)` | `task` (`docs` or `code`), `brief`, `paths`, `repo`, `fallback_model`, `context_paths?`, `mode?` (`write` default, or `patch`), `job_id?`, `max_wait_s?` | `status` (`done`, `busy`, `failed`), `job_id`, `route`, `fallback_model`, `node`, `model`, `summary`, `diffstat`, `flagged[]`, `patch_path`, `rounds`. `busy`/`failed` add `reason`; `busy` adds `best_est_wait_s`; `failed` adds `retryable` |
+| `offload_status()` | none | `local_available`, `gateway_reachable`, `inflight`, `slots`, `cooldown_s`, and per model group `tps` (`null` until known) and `est_wait_s`, plus limits and `inflight` for configured groups. Cheap; call when unsure |
+| `offload_edit(...)` | `task` (`docs` or `code`), `brief`, `paths`, `repo`, `fallback_model`, `context_paths?`, `mode?` (`write` default, or `patch`), `job_id?`, `max_wait_s?` | `status` (`done`, `busy`, `failed`), `job_id`, `route`, `fallback_model`, `node`, `model`, `summary`, `diffstat`, `flagged[]`, `patch_path`, `rounds`, `critic`. A `done` job adds `critic_skipped` and `warning` when the critic could not run, `unbudgeted` when the lease service was unreachable, and `lease_lost` (with `unbudgeted`) when the shared slot was lost while the job ran. `busy`/`failed` add `reason`; `busy` adds `best_est_wait_s`; `failed` adds `retryable` |
 | `offload_report(job_id)` | `job_id` | The full telemetry record. Debug only |
 
 `fallback_model` is required: the cloud model you would run this job on yourself (and will, if this returns busy or failed), for example `haiku`, `sonnet` or `opus`. It is used for cost accounting only. Non-empty, at most 64 characters, `[A-Za-z0-9._:-]+`.
 
-`paths` are the repo-relative files the model may change (nonexistent ones may be created). `context_paths` are read-only source-of-truth files. `repo` is an absolute path on a branch other than `main`/`integration`, with no uncommitted changes in `paths`.
+`paths` are the repo-relative files the model may change (nonexistent ones may be created). `context_paths` are read-only source-of-truth files. A path is read exactly as written: `./`, `//` and `..` are folded, `~`, `$HOME` and `*` are ordinary characters, and an odd spelling (white space around a name, a backslash, control or invisible characters, decomposed accents, an absolute path) is refused, never corrected. One job at a time works on a file; a second one for the same file returns `busy`. `repo` is an absolute path on a branch other than `main`/`integration`, with no uncommitted changes in `paths`.
 
 <details>
 <summary>Sample offload_edit result</summary>
@@ -214,7 +227,7 @@ The shipped file has more options and comments, including the complete `flag_pat
   "job_id": "20261214-a1b2c3",
   "route": "local",
   "fallback_model": "sonnet",
-  "node": "dgx2",
+  "node": "medium-host",
   "model": "qwen3-coder-next",
   "summary": "Rewrote the install section and updated the config table to match the new flags.",
   "diffstat": " README.md | 41 +++++++++++++++++++++++-----------\n 1 file changed, 28 insertions(+), 13 deletions(-)",
@@ -223,7 +236,8 @@ The shipped file has more options and comments, including the complete `flag_pat
     {"file": "README.md", "hunk": "@@ -40,4 +43,4 @@", "reason": "matches flag pattern: sudo"}
   ],
   "patch_path": null,
-  "rounds": 2
+  "rounds": 2,
+  "critic": "ran"
 }
 ```
 
@@ -233,7 +247,7 @@ The `job_id` and flag reasons above are illustrative. Review a flagged hunk with
 
 ## Telemetry and savings
 
-Every job, including `busy` and `failed` ones, writes one JSON record to each configured sink (a JSONL file by default, optionally an HTTP POST). Records are not returned to the orchestrator beyond the `job_id`. A record carries the route, `fallback_model`, the node that served the first draft call (plus `nodes` if calls landed on several), model, `litellm_call_ids`, local tokens in and out per stage (from the gateway's `usage` block; `null` if it is missing), rounds, seconds, tokens/sec, flag and file counts, a counterfactual, and an estimated cloud overhead. `node` comes from the `x-litellm-model-api-base` response header and is `null` if the gateway does not send it. `local_cache` is always `null` because the gateway does not report KV-cache hits; local tokens cost nothing, so this does not affect savings.
+Every job, including `busy` and `failed` ones and requests that were cancelled (`route: cancelled`), writes one JSON record to each configured sink (a JSONL file by default, optionally an HTTP POST). Records are not returned to the orchestrator beyond the `job_id`. They carry names and counts only, never briefs or file content, plus optional `project` and `session` labels. JSONL appends are locked, so several processes can share one file; an `http` sink with `token_env` sends `Authorization: Bearer <token>` and is skipped (with a warning) if that variable is unset. A record carries the route, `fallback_model`, the node that served the first draft call (plus `nodes` if calls landed on several), model, `litellm_call_ids`, local tokens in and out per stage (from the gateway's `usage` block; `null` if it is missing), rounds, seconds, tokens/sec, flag and file counts, a counterfactual, and an estimated cloud overhead. `node` comes from the `x-litellm-model-api-base` response header and is `null` if the gateway does not send it. `local_cache` is always `null` because the gateway does not report KV-cache hits; local tokens cost nothing, so this does not affect savings.
 
 The counterfactual estimates what a cloud subagent running the job's `fallback_model` would have spent on the **first successful draft round** (the cloud would not repeat the local model's mistakes):
 
@@ -248,23 +262,30 @@ cache_write = cache_write_tokens
 
 **The dollar fields are a convenience estimate.** The authoritative cost calculation is done by the orchestrator's nightly job, from these records plus LiteLLM spend logs, joined on `job_id`. Every gateway call carries `job_id`, `task`, `stage`, `round` and `fallback_model` in `x-litellm-spend-logs-metadata`. Estimates use `config/prices.yaml` (USD per million tokens, per model and token type, keyed by `fallback_model`). **Prices ship as `null`.** Copy `config/prices.example.yaml`, fill it from the official pricing page, and until you do, every dollar field stays `null` while token fields still populate. On a subscription plan the real currency is usage limits; dollars are only a proxy.
 
-## Cluster setup
+## Server pool setup
 
-The reference setup is three identical Ollama nodes. Apply `deploy/ollama.env` (or the systemd override `deploy/ollama-override.conf`) on each:
+The reference setup is two or three Ollama servers of **different sizes**, for example a small older GPU, a mid-size one and a large one. Give each size its own LiteLLM model group (`small`, `medium`, `large` in the examples) and describe it under `groups:` in the offload config: the context window the server really runs with, the largest file it should be given, how many calls it can take at once, and (optionally) a starting speed. offload-mcp then sends each job only to groups it fits, tries them in your order (or smallest first), and never gives a server more concurrent calls than its `concurrency`. Do not mix servers of different sizes in one least-busy group.
 
-| Variable | Value | Why |
+Apply `deploy/ollama.env` (or the systemd override `deploy/ollama-override.conf`) on each server and tune it for that server:
+
+| Variable | Example | Why |
 |---|---|---|
 | `OLLAMA_HOST` | `0.0.0.0:11434` | LAN access; firewall to the gateway only |
-| `OLLAMA_MAX_LOADED_MODELS` | `3` | Keep the draft, fallback and critic models resident |
+| `OLLAMA_MAX_LOADED_MODELS` | `3` (small GPU: `1`) | How many models stay resident |
 | `OLLAMA_KEEP_ALIVE` | `-1` | Never unload |
-| `OLLAMA_NUM_PARALLEL` | `2` | Start low if memory bandwidth is the limit |
+| `OLLAMA_NUM_PARALLEL` | `2` (small GPU: `1`) | Keep equal to the group's `concurrency` |
 | `OLLAMA_MAX_QUEUE` | `4` | Fail fast with 503 instead of queueing deeply |
+| `OLLAMA_CONTEXT_LENGTH` | `16384` | Keep equal to the group's `context_tokens`. Models return whole files, so the prompt plus a full copy must fit; check that the server rejects an over-long prompt instead of silently cutting it |
 
 Model tags are config, not code.
 
+### Shared limit across sessions (optional)
+
+`max_agent_slots` counts per process, and every Claude session starts its own process. To enforce one total across sessions, run a lease service that follows [docs/LEASE-API.md](docs/LEASE-API.md) and set `lease.url`. A job then asks for a lease before its first model call and releases it afterwards. If the service says there is no capacity the job returns `busy`; if it cannot be reached the job runs under a local limit of one slot per process and the result is marked `unbudgeted` (or returns `busy`, with `lease.required`). A rejected token (401, 403) fails the job, so revoking a token stops that machine. The lease is renewed while the job runs, given back when it ends or is cancelled, and when the service names a group the job uses only that one. Critic calls are not covered by the lease. A gateway-side limit (a parallel-request limit per virtual key and per deployment in LiteLLM) works without this client.
+
 ### Gateway and per-user tracking
 
-Run LiteLLM and Open WebUI on a machine off the GPU nodes. `deploy/litellm.config.yaml` lists every model on every node with `routing_strategy: least-busy`, stores spend logs and keys in Postgres (`DATABASE_URL`), and maps the `X-OpenWebUI-User-Email` header to a LiteLLM customer. `deploy/open-webui.env` turns on `ENABLE_FORWARD_USER_INFO_HEADERS` so each person's chats show up as their own row on the LiteLLM Logs page. Create a dedicated virtual key for Open WebUI and one per offload-mcp host; never hand out the master key. Step by step, including the verification curl: [deploy/README.md](deploy/README.md).
+Run LiteLLM and Open WebUI on a machine that is not one of the model servers. `deploy/litellm.config.yaml` lists one model group per server class, stores spend logs and keys in Postgres (`DATABASE_URL`), and maps the `X-OpenWebUI-User-Email` header to a LiteLLM customer. `deploy/open-webui.env` turns on `ENABLE_FORWARD_USER_INFO_HEADERS` so each person's chats show up as their own row on the LiteLLM Logs page. Create a dedicated virtual key for Open WebUI and one per offload-mcp host; never hand out the master key. Step by step, including the verification curl: [deploy/README.md](deploy/README.md).
 
 Agents use the same gateway. Each offload-mcp call sends `x-litellm-end-user-id` (`offload@<hostname>` by default), `x-litellm-spend-logs-metadata` and `x-litellm-tags: offload,<task>,<stage>`, so agent traffic is separable from human traffic. offload-mcp cannot see human load, so it infers it from observed throughput and caps itself at `max_agent_slots` per process. If the gateway is down, jobs return `busy` and the orchestrator falls back to cloud. Full spec and rollout phases: [docs/PLAN.md](docs/PLAN.md).
 
@@ -273,12 +294,13 @@ Agents use the same gateway. Each offload-mcp call sends `x-litellm-end-user-id`
 The step-by-step brief for the orchestrating agent (bring-up phases, measurement, redo tracking) is in [docs/HANDOFF.md](docs/HANDOFF.md). The short version for your `CLAUDE.md`; keep it stable, since edits break prompt caching:
 
 ```markdown
-## Offloading to the internal cluster
+## Offloading to local models
 - Docs phases (README, guides, changelogs, comments/docstrings) go to `offload_edit` with task="docs".
 - Pass **paths, never file contents**. Put source-of-truth files in context_paths.
 - The brief must be self-contained: goal, audience, what to change, what not to touch, facts to use.
 - Batch: one docs job per feature merge, not per change.
 - On `done`: read `summary` + `diffstat`, then `git diff` only the flagged hunks. Fix or reject, then commit.
+- On `done` with `critic_skipped: true`: no local critic reviewed it, so read the full diff.
 - On `busy`: spawn a cloud subagent with the same brief. Don't wait or poll.
 - On `failed` with retryable=true: retry once, then use the cloud subagent. Never loop.
 - On `failed` with retryable=false: read `reason`, fix the precondition, or use the cloud subagent.
@@ -286,9 +308,10 @@ The step-by-step brief for the orchestrating agent (bring-up phases, measurement
 
 ## Security model
 
-- **Path allowlist.** The model may only write files listed in `paths`. Absolute paths, `..` escapes, symlink escapes and anything under `.git` are rejected, and so is any file the model returns that is not listed. Files over `max_file_bytes` and binary files are refused.
+- **Sensitive-path deny-list.** The server reads files itself, so Claude's own read restrictions do not apply to it. Paths in `paths` and `context_paths` are checked against a deny-list (on by default: `.env*`, `*.pem`, `*.key`, `id_*` keys, `secrets/`, `.ssh/`, `.aws/`, credentials files, `*.tfstate` and similar; `*.example` templates are exempt). It is applied after `..` is folded and after symlinks are resolved, so a link named `notes.md` that points at `.env` is refused. The job fails before anything is read, naming each refused path. Add patterns with `pipeline.deny_paths`. Hard links are not detected.
+- **Path allowlist.** The model may only write files listed in `paths`. Absolute paths, `..` escapes, symlink escapes and anything under a `.git` (also behind a link) are rejected, and so is any file the model returns that is not listed. A target may not be a link or lie behind one. A context file may be a link only if the file it leads to is listed too. Files over `max_file_bytes` and binary files are refused.
 - **What gets executed.** Only an in-process `py_compile` on `.py`, `bash -n` on `.sh`, and `<cmd> --help` for commands you explicitly list in `allowlisted_commands` (empty by default). Model output is never run.
-- **Git.** offload-mcp never commits or pushes. It refuses to run on `main` or `integration`, and when the target paths have uncommitted changes. `mode="patch"` leaves the working tree untouched.
+- **Git.** offload-mcp never commits or pushes. It refuses to run on a protected branch (`main` and `integration` by default; names or patterns), and when the target paths have uncommitted changes, are git-ignored, or are marked `skip-worktree` or `assume-unchanged`: git would have no copy of what gets replaced. Git-ignored context files are refused as well, since they are often private; `pipeline.allow_ignored_context: true` allows them. `mode="patch"` leaves the working tree untouched.
 - **Secrets and network.** No Anthropic API key is held; cloud fallback is done by the orchestrator. The LiteLLM virtual key is read from an environment variable named in the config, never stored in the config file or logged. Firewall Ollama ports to the gateway; give each offload-mcp host its own virtual key.
 - **Residual risk.** Plausible but wrong text can pass both local checks. That is why commands, config and hardware-sensitive content are always flagged for cloud review, and why you should review the flagged hunks rather than skim them. Repo files are treated as untrusted input to the model, but prompt injection is not fully solvable; the allowlist limits what it can touch.
 
@@ -296,7 +319,11 @@ The step-by-step brief for the orchestrating agent (bring-up phases, measurement
 
 Early software (v0.1).
 
-- Tested against a mocked LiteLLM (`httpx.MockTransport`) only. The real response `usage` block, the `x-litellm-*` response headers, the 429/503 behaviour under load, `user_header_mappings` and Qwen3 `<think>` stripping are not yet verified against a live gateway.
+- **Nothing has been tested on real servers.** All tests use a fake gateway (`httpx.MockTransport`) and hand-written responses that follow the documented shapes of LiteLLM and Ollama replies (`tests/test_realistic.py`); none were recorded from a live system. Not yet verified against real hardware: the real `usage` block and `x-litellm-*` headers, the 429/503/`Retry-After` behaviour under load, whether an over-long prompt is rejected by the servers (the context-window error text is matched by pattern), Qwen3 `<think>` output as the servers really emit it, the measured speeds, `user_header_mappings`, and the lease client against a real service (only a fake one exists).
+- A file that contains the answer format itself (a line `<<<FILE ...` or ending in `<<<END>>>`, as in this project's own sources) cannot be edited; the job fails and says so.
+- The one-job-per-file rule holds inside one process. Two sessions that finish at the same moment are caught by the comparison before writing, except within the last few milliseconds.
+- A request that is cancelled in the instant the files are being written still leaves the edit in the working tree.
+- Size routing uses a character-count estimate of tokens (`chars_per_token`), not a tokenizer.
 - Prompts have not been tuned on real Qwen output. Check the first drafts carefully.
 - The `streamable-http` transport has not been exercised.
 - The `--help` flag check is off until you allow-list commands.

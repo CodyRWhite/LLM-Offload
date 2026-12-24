@@ -5,7 +5,7 @@
 
 ## Goal
 
-Route documentation phases (and later simple code edits) through the `offload-mcp` server. It runs them on the internal Qwen models through the LiteLLM gateway, which load-balances across the 3 DGX nodes. Fall back to a cloud subagent when there's no local capacity or the job fails. Each night, work out what offloading saved, in your nightly dream/pulse.
+Route documentation phases (and later simple code edits) through the `offload-mcp` server. It runs them on the internal Qwen models through the LiteLLM gateway, which sends each job to one of a pool of model servers of different sizes. Fall back to a cloud subagent when there's no local capacity or the job fails. Each night, work out what offloading saved, in your nightly dream/pulse.
 
 ## What exists
 
@@ -30,9 +30,9 @@ Route documentation phases (and later simple code edits) through the `offload-mc
 - Work on a `feature/<topic>` branch, one topic per branch. PRs go into `integration`; `main` only takes PRs from `integration`. Build or deploy only from `integration`. Push your branches.
 - Commits are authored as **Cody White <56890437+CodyRWhite@users.noreply.github.com>**, with no Claude co-author and no "generated with" footer.
 - Back up any file you replace and keep a rollback path. Before deploying, diff against what's currently running.
-- **Stop and ask Cody** before anything on the DGX nodes, the gateway VM, LiteLLM, Postgres or Open WebUI: env changes, service restarts, model pulls, key creation, firewall rules. Those are deploys. Prepare the exact commands and wait for his approval.
-- Never ask Cody to paste secrets (LiteLLM master or virtual keys, database passwords, webhook tokens). Give him a command that prompts for them (`read -rs VAR`) and writes them to a `chmod 600` env file.
-- If the project has a workboard, keep it current as you go. Anything needing Cody's decision or a physical check goes to blocked.
+- **Stop and ask the owner** before anything on the model servers, the gateway host, LiteLLM, Postgres or Open WebUI: env changes, service restarts, model pulls, key creation, firewall rules. Those are deploys. Prepare the exact commands and wait for their approval.
+- Never ask the owner to paste secrets (LiteLLM master or virtual keys, database passwords, webhook tokens). Give them a command that prompts for them (`read -rs VAR`) and writes them to a `chmod 600` env file.
+- If the project has a workboard, keep it current as you go. Anything needing the owner's decision or a physical check goes to blocked.
 
 ## Steps
 
@@ -54,15 +54,15 @@ cp config/offload.example.yaml config/offload.yaml
   set -a; . "$HOME/.config/offload/env"; set +a     # contains LITELLM_API_KEY=...
   exec "$HOME/llm-offload/.venv/bin/offload-mcp" --config "$HOME/llm-offload/config/offload.yaml" "$@"
   EOF
-  # Cody creates the env file himself:
+  # the owner creates the env file themselves:
   #   mkdir -p ~/.config/offload && read -rs K && printf 'LITELLM_API_KEY=%s\n' "$K" > ~/.config/offload/env && chmod 600 ~/.config/offload/env
   ```
 - Review the code before running it against real repos. Pay most attention to `gitops.py` (path safety) and `validate.py`. The only things it executes are `bash -n`, in-process `py_compile`, and allow-listed `--help`.
 
 ### 2. Phased bring-up (follow PLAN.md §8)
 
-**Gateway first (Cody approves; you prepare).** Follow `deploy/README.md`:
-1. LiteLLM with Postgres and least-busy routing over the 3 nodes.
+**Gateway first (the owner approves; you prepare).** Follow `deploy/README.md`:
+1. LiteLLM with Postgres, one model group per server size (see `deploy/litellm.config.yaml`).
 2. Open WebUI pointed at LiteLLM with `ENABLE_FORWARD_USER_INFO_HEADERS=True`.
 3. Virtual keys: one for Open WebUI, one per offload-mcp host.
 
@@ -83,7 +83,7 @@ claude mcp list
   - the JSONL has 5 records, each with a `node`;
   - LiteLLM's spend logs show the calls under `offload@<host>` with the right `job_id` in their metadata;
   - `git status` shows only the intended files changed.
-- **Three or more jobs in parallel.** Confirm LiteLLM spreads them across nodes, using the `node` in the telemetry.
+- **Three or more jobs in parallel.** Confirm jobs land on the groups that fit their size and that a full group sends the next job to another group or returns `busy`, using the `node` and `model` in the telemetry.
 - **Force `busy` once** (`max_wait_s=1`) and confirm the fallback path works end to end, including the dispatch log entry.
 
 ### 3. Orchestrator changes
@@ -104,7 +104,7 @@ Add this to the orchestrator's CLAUDE.md (or equivalent) and keep it stable afte
   facts to use. The local model can't explore or ask questions.
 - Batch: one docs job per feature merge, not per change.
 - On `done`: read `summary` + `diffstat`, then `git diff` **only the flagged hunks**.
-  Fix or reject anything wrong, then commit (author Cody White, no co-author).
+  Fix or reject anything wrong, then commit (the repo's configured git identity, no co-author).
 - On `busy`: spawn a subagent on **`fallback_model`** with the **same brief** and the same
   job_id in its first message. Don't wait or poll.
 - On `failed` with retryable=true: retry `offload_edit` **once**; if it fails again,
@@ -146,7 +146,7 @@ Then write one outcome line: `offload_done`, `offload_fallback` (busy or failed,
      | `fallback` | −overhead (you paid the cloud anyway, plus the attempt) |
      | `redo` | −(overhead + redo cost) |
 3. **Prices:** keep one table in your config, in USD per million tokens per model and token type, taken from https://www.anthropic.com/pricing. Record the price-table version or date with every nightly result. If a price is missing, report tokens only for that model; don't guess.
-4. **Write a daily summary to Cody's analytics,** grouped by task and by `fallback_model`:
+4. **Write a daily summary to the owner's analytics,** grouped by task and by `fallback_model`:
    - jobs, with % done / fallback / redo;
    - local tokens (in/out) and the node split;
    - avoided cost, overhead and net saving, in tokens and $;
@@ -158,15 +158,17 @@ Then write one outcome line: `offload_done`, `offload_fallback` (busy or failed,
 
 ### 5. Merge and first release
 
-**Decisions already made by Cody (don't reopen):**
+**Decisions already made by the owner (don't reopen):**
 - License stays MIT.
-- **No release until bring-up passes.** Tag `v0.1.0` only after the gateway checks, the 5 sequential jobs, the parallel jobs, a forced fallback and one nightly pulse have all succeeded on real data. Report the results to Cody before tagging.
+- **No release until bring-up passes.** Tag `v0.1.0` only after the gateway checks, the 5 sequential jobs, the parallel jobs, a forced fallback and one nightly pulse have all succeeded on real data. Report the results to the owner before tagging.
 - **Local models stay at $0 in LiteLLM.** Don't set `input_cost_per_token`/`output_cost_per_token` on them. The nightly pulse is the only source of savings figures.
 
 
 When the bring-up and step 4 work (one nightly pulse ran with real data): PR your orchestrator feature branch into `integration`, push it, and update the workboard.
 
 ## Known gaps (verify these first)
+
+- Everything in this repository, including the mixed-pool routing (named groups, size routing, per-group concurrency), the sensitive-path deny-list, line-ending preservation, `Retry-After` handling, the lease client and the `<think>` handling, has only been tested against a fake gateway and hand-written, LiteLLM-shaped responses (`tests/test_realistic.py`). Nothing has been run against real model servers or a real LiteLLM.
 
 - offload-mcp was tested against a mocked LiteLLM. Confirm these against the real gateway, starting with the curl in `deploy/README.md`:
   - the `usage` block, and the `x-litellm-*` response headers (does the node header hold a full URL?);
@@ -183,7 +185,7 @@ When the bring-up and step 4 work (one nightly pulse ran with real data): PR you
 
 1. Test results (pytest summary) and anything you changed in the code, with the reasons.
 2. Bring-up results: job IDs, statuses, nodes used, spend-log rows found, and anything odd in the flags.
-3. The exact gateway, node and Open WebUI commands you prepared for Cody, and whether he approved them.
+3. The exact gateway, node and Open WebUI commands you prepared for the owner, and whether he approved them.
 4. The CLAUDE.md diff you applied, and where the dispatch and outcome lines are written.
 5. The first nightly pulse output, with the price-table version.
 6. Open questions or blockers.

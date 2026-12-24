@@ -9,6 +9,8 @@ _THINK = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 _BLOCK = re.compile(r"^[ \t]*<<<FILE[ \t]+(.+?)[ \t]*>>>[ \t]*\r?\n(.*?)(?:\r?\n)?[ \t]*<<<END>>>[ \t]*$",
                     re.DOTALL | re.MULTILINE)
 _OPEN = re.compile(r"^[ \t]*<<<FILE\b", re.MULTILINE)
+_END = re.compile(r"<<<END>>>[ \t]*$", re.MULTILINE)      # what _BLOCK takes for the end of a block
+_MARK = re.compile(r"^[ \t]*<<<FILE\b|<<<END>>>[ \t]*$", re.MULTILINE)
 _SUMMARY = re.compile(r"^[ \t]*SUMMARY:[ \t]*(.*?)[ \t]*$", re.MULTILINE)
 
 
@@ -19,8 +21,50 @@ class Draft:
     errors: list[str] = field(default_factory=list)
 
 
+def has_markers(text: str) -> bool:
+    """True if a file has lines that would be read as the start or the end of a FILE block. A model
+    returns files whole, so such a file cannot be sent through this format."""
+    return bool(_MARK.search(text))
+
+
+def _in_block(text: str, pos: int) -> bool:
+    """True if `pos` lies between a FILE marker and the END that closes it."""
+    before = None
+    for m in _MARK.finditer(text):
+        is_open = "<<<FILE" in m.group(0)
+        if m.start() >= pos:
+            return before is True and not is_open
+        before = is_open
+    return False
+
+
 def strip_think(text: str) -> str:
-    return _THINK.sub("", text)
+    """Remove a reasoning prefix (Qwen3 style) and keep the answer.
+
+    Handles `<think>...</think>` blocks, a reply that starts mid-reasoning and only has the closing
+    `</think>` (the chat template already opened the tag), and reasoning cut off by the token limit
+    (an unclosed `<think>`: nothing is left). A tag inside a complete FILE block is content, so a
+    file body that documents these tags is left alone."""
+    t = text
+    while True:                                   # leading blocks
+        st = t.lstrip()
+        if not st[:7].lower() == "<think>":
+            break
+        end = st.lower().find("</think>")
+        if end < 0:
+            return ""                             # reasoning never finished: there is no answer
+        t = st[end + 8:]
+    st = t.lstrip()
+    if not _OPEN.match(st):
+        low = st.lower()
+        close = low.find("</think>")
+        while close >= 0 and _in_block(st, close):
+            close = low.find("</think>", close + 1)
+        if close >= 0 and "<think>" not in low[:close]:
+            st = st[close + 8:]                   # orphan closing tag: everything before it is reasoning
+    m = _OPEN.search(st)
+    head, tail = (st[:m.start()], st[m.start():]) if m else (st, "")
+    return _THINK.sub("", head) + tail
 
 
 def parse_draft(text: str) -> Draft:
@@ -40,7 +84,16 @@ def parse_draft(text: str) -> Draft:
         d.errors.append("no <<<FILE path>>> ... <<<END>>> blocks found in output")
     elif n_open != len(matches):
         d.errors.append("unterminated or malformed FILE block (missing <<<END>>>)")
+    elif len(_END.findall(text)) != len(matches):
+        # the block was closed at the first one, so the rest of that file would be lost
+        d.errors.append("a line <<<END>>> inside a file body, or one too many: write <<<END>>> once per file, at its end")
     outside = _BLOCK.sub("", text)
+    stray = [ln for ln in outside.splitlines()
+             if ln.strip() and not _SUMMARY.match(ln) and not ln.strip().startswith("```")]
+    if matches and not d.errors and stray:
+        # An END line inside a file body closes the block early and leaves the rest of the body here.
+        d.errors.append("text outside the FILE blocks (after <<<END>>>?): output nothing but FILE blocks and one "
+                        "SUMMARY line; a line <<<END>>> must not appear inside a file")
     sm = _SUMMARY.search(outside)
     if sm:
         d.summary = sm.group(1).strip()

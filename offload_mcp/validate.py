@@ -22,6 +22,7 @@ from urllib.parse import unquote
 import yaml
 
 from .config import PipelineCfg
+from .paths import PathError, canonical_path
 
 SHELL_LANGS = {"sh", "bash", "shell", "zsh", "console", "shell-session", "shellsession"}
 MD_EXTS = {".md", ".markdown", ".mdx"}
@@ -34,11 +35,6 @@ SHELL_BUILTINS = {
     "wait", "shift", "true", "false", ":", "time", "!", "in", "select", "umask", "ulimit", "type",
     "command", "builtin", "hash", "pwd", "history", "jobs", "fg", "bg", "kill", "let", "getopts",
 }
-
-
-def norm_path(p: str) -> str:
-    p = p.strip().replace("\\", "/")
-    return posixpath.normpath(p)
 
 
 @dataclass
@@ -113,6 +109,7 @@ def _check_syntax(path: str, text: str, cfg: PipelineCfg) -> str | None:
                     fh.write(text)
                 try:
                     r = subprocess.run([bash, "-n", f], capture_output=True, text=True,
+                                       encoding="utf-8", errors="replace",
                                        timeout=cfg.help_timeout_s, stdin=subprocess.DEVNULL)
                 except subprocess.TimeoutExpired:
                     return f"{path}: bash -n timed out"
@@ -163,6 +160,7 @@ class _HelpCache:
             if exe:
                 try:
                     r = subprocess.run([exe, "--help"], capture_output=True, text=True,
+                                       encoding="utf-8", errors="replace",
                                        timeout=self.cfg.help_timeout_s, stdin=subprocess.DEVNULL)
                     out = (r.stdout or "") + (r.stderr or "")
                 except (subprocess.TimeoutExpired, OSError):
@@ -271,10 +269,14 @@ def _markdown_warnings(path: str, text: str, old: str | None, root: Path, new_fi
 def validate(*, files: dict[str, str], originals: dict[str, str | None], allowed: list[str],
              task: str, cfg: PipelineCfg, repo_root: Path) -> ValidationResult:
     res = ValidationResult()
-    allowed_n = {norm_path(a) for a in allowed}
+    allowed_n = {canonical_path(a) for a in allowed}
     norm_files: dict[str, str] = {}
     for raw, text in files.items():
-        p = norm_path(raw)
+        try:
+            p = canonical_path(raw)
+        except PathError as e:
+            res.errors.append(f"file outside allowed paths: {e.reason}")
+            continue
         if p in norm_files:
             res.errors.append(f"duplicate output for {p}")
         elif p not in allowed_n:

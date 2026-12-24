@@ -37,7 +37,7 @@
   <!-- row 1 -->
   <rect x="45" y="90" width="180" height="80" rx="8" fill="#566573"/>
   <text class="t" x="135" y="116">Router</text>
-  <text class="s" x="135" y="137">pick node + model</text>
+  <text class="s" x="135" y="137">pick group + server</text>
   <text class="s" x="135" y="154">busy if wait &gt; max_wait_s</text>
 
   <rect x="275" y="90" width="180" height="80" rx="8" fill="#2f6fdb"/>

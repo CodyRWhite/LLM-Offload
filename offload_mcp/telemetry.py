@@ -1,8 +1,11 @@
 """Telemetry record (PLAN section 6), savings math and sinks."""
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import os
+import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,7 +18,19 @@ except ImportError:  # pragma: no cover
 
 from .config import Config, CounterfactualCfg, SinkCfg, load_prices
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None  # type: ignore[assignment]
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None  # type: ignore[assignment]
+
 log = logging.getLogger("offload.telemetry")
+ENV_PROJECT, ENV_SESSION = "OFFLOAD_PROJECT", "OFFLOAD_SESSION"
+LABEL_MAX = 100
+_DRIVE_RE = re.compile(r"[A-Za-z]:[\\/]")
 SCHEMA = 2
 PRICE_KEYS = ("input", "output", "cache_read", "cache_write")
 
@@ -62,7 +77,7 @@ def build_record(*, job_id: str, task: str, route: str, fallback_model: str | No
                  calls: list[CallStat], rounds: int, successful_draft: CallStat | None,
                  cf: CounterfactualCfg, prices: dict[str, dict[str, float | None]],
                  flags: int, files: int, args_chars: int, result_chars: int,
-                 ts: datetime | None = None) -> dict[str, Any]:
+                 critic: str | None = None, budget: str | None = None, ts: datetime | None = None) -> dict[str, Any]:
     """Dollar fields are a convenience estimate. The authoritative cost calculation is the
     orchestrator's nightly job, from these records plus LiteLLM spend logs joined on job_id."""
     by_stage: dict[str, dict[str, int | None]] = {"draft": {"in": 0, "out": 0}, "critic": {"in": 0, "out": 0}}
@@ -124,8 +139,39 @@ def build_record(*, job_id: str, task: str, route: str, fallback_model: str | No
         "cloud_overhead": {"in_est": oh_in, "out_est": oh_out, "est_cost_usd": _round_cost(oh_cost)},
         "est_savings_usd": _round_cost(savings_usd),
         "est_savings_tokens": savings_tokens,
-        "flags": flags, "files": files,
+        "flags": flags, "files": files, "critic": critic, "budget": budget,
     }
+
+
+def clean_label(value: object, what: str) -> str | None:
+    """A label is a name, nothing else: an ordinary folder or project name such as "Home Garden" or
+    "group/app". Paths, control characters and very long text are dropped."""
+    if value is None or value == "":
+        return None
+    if (isinstance(value, str) and len(value) <= LABEL_MAX and value.isprintable() and value == value.strip()
+            and value[0].isalnum() and "\\" not in value and ".." not in value and not _DRIVE_RE.match(value)):
+        return value
+    log.warning("telemetry %s label ignored: use a plain name of at most %d characters, not a path", what, LABEL_MAX)
+    return None
+
+
+def append_line(path: Path, line: str) -> None:
+    """Append one line so that concurrent processes cannot interleave: O_APPEND, one write() call
+    for the whole record, and an advisory lock around it (covers filesystems and platforms where
+    append is not atomic for large writes)."""
+    data = (line + "\n").encode("utf-8")
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+    try:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        elif msvcrt is not None:  # pragma: no cover - Windows
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view):]
+    finally:
+        os.close(fd)   # closing releases the lock
 
 
 class Telemetry:
@@ -137,18 +183,31 @@ class Telemetry:
     def _jsonl_path(self, sink: SinkCfg) -> Path:
         return self.cfg.resolve_path(sink.path or ".offload/telemetry.jsonl")
 
+    def labels(self) -> dict[str, str | None]:
+        t = self.cfg.telemetry
+        return {"project": clean_label(t.project or os.environ.get(ENV_PROJECT), "project"),
+                "session": clean_label(t.session or os.environ.get(ENV_SESSION), "session")}
+
     async def emit(self, record: dict[str, Any]) -> None:
+        record = {**record, **self.labels()}
         for sink in self.cfg.telemetry.sinks:
             try:
                 if sink.type == "jsonl":
                     p = self._jsonl_path(sink)
                     p.parent.mkdir(parents=True, exist_ok=True)
-                    with p.open("a", encoding="utf-8") as fh:
-                        fh.write(json.dumps(record, separators=(",", ":")) + "\n")
+                    await asyncio.to_thread(append_line, p, json.dumps(record, separators=(",", ":")))
                 elif sink.type == "http" and sink.url:
+                    headers: dict[str, str] = {}
+                    if sink.token_env:
+                        token = os.environ.get(sink.token_env, "").strip()
+                        if not token:
+                            log.warning("telemetry http sink %s skipped: env var %s is not set",
+                                        sink.url, sink.token_env)
+                            continue
+                        headers["Authorization"] = f"Bearer {token}"
                     async with httpx.AsyncClient(transport=self.transport,
                                                  timeout=httpx.Timeout(sink.timeout_s)) as c:
-                        r = await c.post(sink.url, json=record)
+                        r = await c.post(sink.url, json=record, headers=headers)
                         if r.status_code >= 400:
                             log.warning("telemetry http sink %s -> HTTP %s", sink.url, r.status_code)
                 else:

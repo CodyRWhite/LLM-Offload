@@ -73,7 +73,7 @@ def test_retry_then_done_end_to_end(repo, tmp_path):
     cfg, p = build(tmp_path, node)
     res = go(p, repo, job_id="docs-test-1")
     assert res["status"] == "done" and res["route"] == "local" and res["rounds"] == 2
-    assert res["node"] == "dgx1" and res["model"] == "qwen3-coder-next" and res["fallback_model"] == "sonnet"
+    assert res["node"] == "node-a" and res["model"] == "qwen3-coder-next" and res["fallback_model"] == "sonnet"
     assert res["summary"] == "added a sentence" and res["patch_path"] is None
     assert "1 file changed, 1 insertion(+), 1 deletion(-)" in res["diffstat"]
     assert res["flagged"] == []
@@ -89,7 +89,7 @@ def test_retry_then_done_end_to_end(repo, tmp_path):
     # telemetry
     (rec,) = records(tmp_path)
     assert rec["job_id"] == "docs-test-1" and rec["route"] == "local" and rec["files"] == 1 and rec["flags"] == 0
-    assert rec["fallback_model"] == "sonnet" and rec["node"] == "dgx1" and rec["nodes"] == ["dgx1"]
+    assert rec["fallback_model"] == "sonnet" and rec["node"] == "node-a" and rec["nodes"] == ["node-a"]
     assert rec["litellm_call_ids"] == ["call-1", "call-2", "call-3"]
     assert rec["counterfactual"]["model"] == "sonnet"
     # every gateway call carried the tags the nightly job joins on
@@ -147,7 +147,7 @@ def test_high_severity_critic_retries_then_fails_when_out_of_rounds(repo, tmp_pa
 
 def test_busy_when_over_max_wait_emits_telemetry(repo, tmp_path):
     node = FakeGateway()
-    cfg, p = build(tmp_path, node)
+    cfg, p = build(tmp_path, node, router={"default_tps": {"qwen3-coder-next": 20, "qwen3-coder:30b": 20}})
     res = go(p, repo, max_wait_s=1)
     assert res["status"] == "busy" and res["route"] == "busy" and res["best_est_wait_s"] > 1
     assert res["fallback_model"] == "sonnet"
@@ -276,13 +276,13 @@ def test_valid_fallback_model_accepted(repo, tmp_path, ok):
 
 def test_nodes_recorded_when_calls_land_on_several(repo, tmp_path):
     node = FakeGateway()
-    node.nodes = ["http://dgx2:11434", "http://dgx3:11434"]
+    node.nodes = ["http://node-b:11434", "http://node-c:11434"]
     node.responses = [GOOD, "[]"]
     cfg, p = build(tmp_path, node)
     res = go(p, repo)
-    assert res["node"] == "dgx2"
+    assert res["node"] == "node-b"
     rec = records(tmp_path)[0]
-    assert rec["node"] == "dgx2" and rec["nodes"] == ["dgx2", "dgx3"]
+    assert rec["node"] == "node-b" and rec["nodes"] == ["node-b", "node-c"]
 
 
 def test_refuses_main_and_bad_paths(repo, tmp_path):
@@ -334,3 +334,117 @@ def test_flagged_capped_at_30(repo, tmp_path):
     assert "SOURCE" not in node.chat_calls[0]["messages"][1]["content"]
     assert "CONTEXT FILE (read-only): docs/a.md" in node.chat_calls[0]["messages"][1]["content"]
     assert records(tmp_path)[0]["flags"] == 40
+
+
+# ---- a 5xx from one model group moves on to the next group ----
+@pytest.mark.parametrize("code", [500, 502, 504])
+def test_5xx_from_one_group_tries_the_next_group(repo, tmp_path, code):
+    node = FakeGateway()
+    node.status_by_model = {"qwen3-coder-next": code}
+    node.responses = [GOOD, "[]"]
+    cfg, p = build(tmp_path, node)
+    res = go(p, repo)
+    assert res["status"] == "done" and res["model"] == "qwen3-coder:30b"
+    assert [c["model"] for c in node.chat_calls[:2]] == ["qwen3-coder-next", "qwen3-coder:30b"]
+    assert not p.router.in_cooldown()          # a server error is not a capacity signal
+
+
+def test_5xx_from_every_group_is_failed_retryable_and_names_the_groups(repo, tmp_path):
+    node = FakeGateway()
+    node.status_chat = 500
+    cfg, p = build(tmp_path, node)
+    res = go(p, repo)
+    assert res["status"] == "failed" and res["retryable"] is True
+    assert "qwen3-coder-next" in res["reason"] and "qwen3-coder:30b" in res["reason"]
+    assert not p.router.in_cooldown()
+
+
+def test_5xx_then_503_is_busy(repo, tmp_path):
+    node = FakeGateway()
+    node.status_by_model = {"qwen3-coder-next": 500, "qwen3-coder:30b": 503}
+    cfg, p = build(tmp_path, node)
+    res = go(p, repo)
+    assert res["status"] == "busy" and p.router.in_cooldown()
+
+
+# ---- a skipped critic must be impossible to miss ----
+def test_critic_out_of_capacity_is_prominent_in_the_result_and_telemetry(repo, tmp_path):
+    node = FakeGateway()
+    node.status_by_model = {"qwen3:32b": 503}
+    node.responses = [GOOD]
+    cfg, p = build(tmp_path, node)
+    res = go(p, repo)
+    assert res["status"] == "done"
+    assert res["critic"] == "skipped" and res["critic_skipped"] is True
+    assert res["summary"].startswith("[CRITIC SKIPPED")
+    assert "full diff" in res["warning"].lower() and "503" in res["warning"]
+    assert any("critic skipped" in f["reason"] for f in res["flagged"])
+    (rec,) = records(tmp_path)
+    assert rec["critic"] == "skipped"
+
+
+def test_unparsable_critic_output_counts_as_skipped(repo, tmp_path):
+    node = FakeGateway()
+    node.responses = [GOOD, "I think it looks fine."]
+    cfg, p = build(tmp_path, node)
+    res = go(p, repo)
+    assert res["status"] == "done" and res["critic_skipped"] is True
+    assert "not valid JSON" in res["warning"]
+
+
+def test_normal_and_disabled_critic_are_not_alarming(repo, tmp_path):
+    node = FakeGateway()
+    node.responses = [GOOD, "[]"]
+    cfg, p = build(tmp_path, node)
+    res = go(p, repo)
+    assert res["critic"] == "ran" and "critic_skipped" not in res and "warning" not in res
+    assert not res["summary"].startswith("[")
+    git(repo, "checkout", "--", "docs/a.md")
+    node2 = FakeGateway()
+    node2.responses = [GOOD]
+    cfg, p2 = build(tmp_path, node2, pipeline={"critic_enabled": False})
+    res2 = go(p2, repo, job_id="nocritic")
+    assert res2["critic"] == "off" and "critic_skipped" not in res2
+
+
+# ---- realistic durations with the shipped router defaults ----
+def test_short_replies_with_default_limits_never_lock_out_the_draft_groups_or_the_critic(repo, tmp_path):
+    """120 tokens in 8 s (mostly prompt reading) and a critic that says "[]" after 4 s: the normal case."""
+    node = FakeGateway()
+
+    def draft(_payload):
+        node.completion_tokens, node.duration_ms = 120, 8000
+        return GOOD.replace("a new sentence", f"edit {len(node.chat_calls)}")
+
+    def critic(_payload):
+        node.completion_tokens, node.duration_ms = 2, 4000
+        return "[]"
+
+    node.responses = [draft, critic] * 4
+    cfg, p = build(tmp_path, node, router={"max_wait_s": 120})
+    for i in range(4):
+        res = go(p, repo, job_id=f"j{i}")
+        assert res["status"] == "done" and res["critic"] == "ran", res
+        git(repo, "commit", "-qam", "x")
+    assert asyncio.run(p.router.status())["local_available"] is True
+
+
+# ---- files that contain the answer format itself ----
+@pytest.mark.parametrize("line", ["<<<END>>>", "  <<<FILE x>>>", "end each one with <<<END>>>"])
+def test_a_target_with_block_markers_is_refused_before_any_call(repo, tmp_path, line):
+    (repo / "docs" / "a.md").write_text(ORIG + f"\n{line}\n\nThe rest must not be lost.\n")
+    git(repo, "commit", "-qam", "format")
+    node = FakeGateway()
+    cfg, p = build(tmp_path, node)
+    res = go(p, repo)
+    assert res["status"] == "failed" and res["retryable"] is False and "markers" in res["reason"]
+    assert node.chat_calls == []
+
+
+def test_a_draft_that_puts_an_end_marker_into_a_body_is_sent_back(repo, tmp_path):
+    cut = GOOD.replace("More text", "<<<END>>>\n\nMore text")
+    node = FakeGateway()
+    node.responses = [cut, GOOD, "[]"]
+    cfg, p = build(tmp_path, node)
+    res = go(p, repo, context_paths=[])
+    assert res["status"] == "done" and res["rounds"] == 2 and "new sentence" in (repo / "docs" / "a.md").read_text()

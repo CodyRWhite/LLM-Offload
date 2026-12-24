@@ -1,6 +1,6 @@
 # Gateway deploy checklist
 
-LiteLLM runs on a VM off the DGX nodes and serves both Open WebUI (humans) and offload-mcp (agents).
+LiteLLM runs on a host that is not one of the model servers and serves both Open WebUI (humans) and offload-mcp (agents).
 Everything below happens on the gateway VM unless noted. Replace `litellm:4000` with your gateway URL.
 
 1. **Postgres for LiteLLM.** Create a database and role, then export the connection string as
@@ -33,10 +33,10 @@ Everything below happens on the gateway VM unless noted. Replace `litellm:4000` 
    curl -si http://litellm:4000/v1/chat/completions \
      -H "Authorization: Bearer $LITELLM_API_KEY" -H 'Content-Type: application/json' \
      -H 'x-litellm-end-user-id: offload@check' -H 'x-litellm-tags: offload,check' \
-     -d '{"model": "qwen3-coder-next", "messages": [{"role": "user", "content": "say ok"}], "stream": false}' \
+     -d '{"model": "small", "messages": [{"role": "user", "content": "say ok"}], "stream": false}' \
      | grep -iE '^(x-litellm-model-api-base|x-litellm-call-id|x-litellm-model-id|x-litellm-response-duration-ms):|"usage"'
    ```
-   Expect the `x-litellm-model-api-base` header naming a DGX node and a `"usage"` object with
+   Expect the `x-litellm-model-api-base` header naming the server that answered and a `"usage"` object with
    `prompt_tokens` and `completion_tokens`. If `usage` is absent, offload-mcp records null tokens.
 7. **Firewall.** Ollama ports reachable from the gateway VM only; the gateway reachable from Open WebUI and
    the orchestrator machines.
