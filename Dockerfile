@@ -1,7 +1,7 @@
 # offload-mcp container, for Docker MCP Gateway / ToolHive.
 # Mount repos at the SAME absolute path as on the host, so the `repo` paths the
 # orchestrator passes resolve inside the container:
-#   docker run -i --rm -v /home/cody/src:/home/cody/src \
+#   docker run -i --rm -v /home/me/src:/home/me/src \
 #     -v $PWD/config:/config:ro -v offload-telemetry:/data \
 #     offload-mcp --config /config/offload.yaml
 FROM python:3.12-slim

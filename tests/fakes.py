@@ -20,7 +20,7 @@ class FakeGateway:
         self.chat_calls: list[dict] = []        # parsed JSON payloads (chat only)
         self.prompt_tokens: int | None = 500
         self.completion_tokens: int | None = 100
-        self.nodes = ["http://dgx1:11434"]      # x-litellm-model-api-base, cycled per call
+        self.nodes = ["http://node-a:11434"]      # x-litellm-model-api-base, cycled per call
         self.send_headers = True
         self.duration_ms: int | None = 2000     # -> 50 tps
         self.error_body: Any = None             # body for forced error statuses (dict -> JSON, str -> text)

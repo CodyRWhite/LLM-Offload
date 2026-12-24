@@ -10,9 +10,9 @@ from offload_mcp.telemetry import CallStat, Telemetry, build_record
 CF = CounterfactualCfg(orchestrator_model="sonnet", tokenizer_factor=1.1,
                        agent_turns=5, cached_prefix_tokens=1000, cache_write_tokens=2000)
 CALLS = [
-    CallStat("draft", "m", 1000, 400, node="dgx1", model_id="id1", duration_ms=4000, call_id="c1", wall_s=5.0, round=1),
-    CallStat("draft", "m", 1200, 500, node="dgx1", model_id="id1", duration_ms=5000, call_id="c2", wall_s=6.0, round=2),
-    CallStat("critic", "c", 800, 100, node="dgx2", model_id="id2", duration_ms=1000, call_id="c3", wall_s=2.0),
+    CallStat("draft", "m", 1000, 400, node="node-a", model_id="id1", duration_ms=4000, call_id="c1", wall_s=5.0, round=1),
+    CallStat("draft", "m", 1200, 500, node="node-a", model_id="id1", duration_ms=5000, call_id="c2", wall_s=6.0, round=2),
+    CallStat("critic", "c", 800, 100, node="node-b", model_id="id2", duration_ms=1000, call_id="c3", wall_s=2.0),
 ]
 
 
@@ -64,7 +64,7 @@ def test_schema_keys_exact():
 
 def test_nodes_call_ids_and_first_draft_node():
     r = rec({})
-    assert r["node"] == "dgx1" and r["nodes"] == ["dgx1", "dgx2"]
+    assert r["node"] == "node-a" and r["nodes"] == ["node-a", "node-b"]
     assert r["litellm_call_ids"] == ["c1", "c2", "c3"]
     assert [c["call_id"] for c in r["call_log"]] == ["c1", "c2", "c3"]
     assert r["call_log"][2]["model_id"] == "id2" and r["call_log"][2]["stage"] == "critic"

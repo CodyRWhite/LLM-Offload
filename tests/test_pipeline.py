@@ -73,7 +73,7 @@ def test_retry_then_done_end_to_end(repo, tmp_path):
     cfg, p = build(tmp_path, node)
     res = go(p, repo, job_id="docs-test-1")
     assert res["status"] == "done" and res["route"] == "local" and res["rounds"] == 2
-    assert res["node"] == "dgx1" and res["model"] == "qwen3-coder-next" and res["fallback_model"] == "sonnet"
+    assert res["node"] == "node-a" and res["model"] == "qwen3-coder-next" and res["fallback_model"] == "sonnet"
     assert res["summary"] == "added a sentence" and res["patch_path"] is None
     assert "1 file changed, 1 insertion(+), 1 deletion(-)" in res["diffstat"]
     assert res["flagged"] == []
@@ -89,7 +89,7 @@ def test_retry_then_done_end_to_end(repo, tmp_path):
     # telemetry
     (rec,) = records(tmp_path)
     assert rec["job_id"] == "docs-test-1" and rec["route"] == "local" and rec["files"] == 1 and rec["flags"] == 0
-    assert rec["fallback_model"] == "sonnet" and rec["node"] == "dgx1" and rec["nodes"] == ["dgx1"]
+    assert rec["fallback_model"] == "sonnet" and rec["node"] == "node-a" and rec["nodes"] == ["node-a"]
     assert rec["litellm_call_ids"] == ["call-1", "call-2", "call-3"]
     assert rec["counterfactual"]["model"] == "sonnet"
     # every gateway call carried the tags the nightly job joins on
@@ -276,13 +276,13 @@ def test_valid_fallback_model_accepted(repo, tmp_path, ok):
 
 def test_nodes_recorded_when_calls_land_on_several(repo, tmp_path):
     node = FakeGateway()
-    node.nodes = ["http://dgx2:11434", "http://dgx3:11434"]
+    node.nodes = ["http://node-b:11434", "http://node-c:11434"]
     node.responses = [GOOD, "[]"]
     cfg, p = build(tmp_path, node)
     res = go(p, repo)
-    assert res["node"] == "dgx2"
+    assert res["node"] == "node-b"
     rec = records(tmp_path)[0]
-    assert rec["node"] == "dgx2" and rec["nodes"] == ["dgx2", "dgx3"]
+    assert rec["node"] == "node-b" and rec["nodes"] == ["node-b", "node-c"]
 
 
 def test_refuses_main_and_bad_paths(repo, tmp_path):

@@ -61,4 +61,4 @@ def test_example_config_loads_gateway_only():
     assert cfg.gateway.url == "http://litellm:4000" and cfg.gateway.api_key_env == "LITELLM_API_KEY"
     assert cfg.router.max_agent_slots == 4 and cfg.router.cooldown_s == 30
     assert not hasattr(cfg, "nodes") and not hasattr(cfg.telemetry.counterfactual, "model")
-    assert cfg.models.draft["docs"][0] == "qwen3-coder-next"
+    assert cfg.models.draft["docs"][0] == "small"
