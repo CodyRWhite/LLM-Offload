@@ -15,27 +15,56 @@ from .config import RouterCfg
 
 _NON_ASCII = re.compile(r"[^\x00-\x7f]")
 _ASCII_SYMBOL = re.compile(r"[\x21-\x2f\x3a-\x40\x5b-\x60\x7b-\x7e]")   # ASCII punctuation, not letters/digits/space
+_DIGIT = re.compile(r"[0-9]")
 _RUN = re.compile(r"(.)\1{2,}", re.DOTALL)
+_NUMBER = re.compile(r"[0-9][0-9.,:/-]*")   # 3.14, 2026-12-24, 10:15:00, 1,234: every character is its own token
+_BLOB = re.compile(r"[A-Za-z0-9+/=_-]{16,}")   # a long run without spaces: hash, UUID, base64, a number
 
-# Tokens per character for characters that tokenize badly. A non-ASCII character (CJK, many accents)
-# is about one token or more; JSON, regexes and shell code are mostly punctuation, a token per one or two
-# characters. These raise the estimate for such text and change it by about 2 % for English prose.
+# Tokens per character for text that tokenizes badly. Measured with the published Qwen3 tokenizer.json
+# (the Qwen family splits every number into single digits), on random samples:
+#   digits              1.00 token per character    hex                0.88
+#   CSV of decimals     1.00                        UUID lines         0.88
+#   base64              0.74                        log lines          0.78
+#   minified JSON       0.60                        Japanese           0.57 (1.77 characters per token)
+#   Python code, English or German prose: 3.9 to 4.3 characters per token.
+# The factors below sit at or above those figures, so such text is not under-counted, and change the
+# estimate for English prose by under 5 %.
 NON_ASCII_TOKENS = 1.0
 SYMBOL_TOKENS = 0.7
+DIGIT_TOKENS = 1.0          # every ASCII digit is its own token in Qwen-family tokenizers
+BLOB_TOKENS = 0.9           # other characters of a long digit-bearing run (hex, UUID, base64, hashes)
+_BLOB_MIN_DIGIT_SHARE = 0.1  # a long run needs this share of digits to count as a blob: plain identifiers and paths do not
 
 
 def estimate_tokens(text: str, rc: RouterCfg) -> float:
     """An upper-leaning token estimate of `text`.
 
     router.dense_estimate false: plain len / chars_per_token (the older estimate). True (default):
-    letters, digits and spaces at chars_per_token, ASCII punctuation at 0.7 token each and non-ASCII
-    characters at one token each, so dense code, JSON and non-English text are not under-counted."""
+    letters and spaces at chars_per_token, ASCII digits at 1 token each (with the . , : / - inside a number), other ASCII punctuation at 0.7 and
+    non-ASCII characters at 1, and a long space-free run that holds at least 10 % digits (hex, UUIDs, base64,
+    hashes) at 0.9 per non-digit character, so dense text is not under-counted."""
     if not rc.dense_estimate:
         return len(text) / rc.chars_per_token
+    blob = 0.0
+
+    def take(m: re.Match) -> str:
+        nonlocal blob
+        run = m.group(0)
+        digits = len(_DIGIT.findall(run))
+        if digits < _BLOB_MIN_DIGIT_SHARE * len(run):
+            return run
+        blob += digits * DIGIT_TOKENS + (len(run) - digits) * BLOB_TOKENS
+        return ""
+
+    text = _BLOB.sub(take, text)
+    numbers = sum(len(m) for m in _NUMBER.findall(text))     # digits and their separators: 1 token each
+    text = _NUMBER.sub("", text)
     non_ascii = len(_NON_ASCII.findall(text))
     symbols = len(_ASCII_SYMBOL.findall(text))
-    plain = len(text) - non_ascii - symbols
-    return plain / rc.chars_per_token + symbols * SYMBOL_TOKENS + non_ascii * NON_ASCII_TOKENS
+    digits = len(_DIGIT.findall(text))
+    plain = len(text) - non_ascii - symbols - digits
+    return (blob + numbers * DIGIT_TOKENS + plain / rc.chars_per_token + symbols * SYMBOL_TOKENS + non_ascii * NON_ASCII_TOKENS
+            + digits * DIGIT_TOKENS)
 
 
 def estimate_messages(messages: list[dict[str, str]], rc: RouterCfg) -> float:
@@ -55,16 +84,23 @@ def _int(v: Any) -> int:
 
 
 def cached_extra(usage: dict) -> int:
-    """Prompt tokens that a gateway reports apart from prompt_tokens. In the OpenAI shape
-    (prompt_tokens_details.cached_tokens) they are already inside prompt_tokens: they only count here if
-    larger than prompt_tokens, which shows they are not. Anthropic-style cache_read_input_tokens and
-    cache_creation_input_tokens, and Ollama's prompt_eval_cached_count, are added only when larger too."""
+    """Prompt tokens that a gateway reports apart from prompt_tokens, to add to it.
+
+    The cached figures (prompt_tokens_details.cached_tokens, cache_read_input_tokens, Ollama's
+    prompt_eval_cached_count) can be the same number under two names, so the largest counts, not their sum.
+    It is added only when larger than prompt_tokens: in the OpenAI shape the cached tokens are already
+    inside prompt_tokens, and adding them again would hide a cut from the low-count rule and could trip the
+    window rules. The same holds for cache_creation_input_tokens: an Anthropic-style usage keeps it apart from
+    the prompt count, but a gateway may fold it in; it is added only if it alone is larger than prompt_tokens
+    (proof that it is not inside). Both cases are then folded into one figure, the largest. A smaller figure
+    is ignored: that errs towards a false alarm, which costs one job, never towards hiding a cut."""
     pt = _int(usage.get("prompt_tokens"))
     details = usage.get("prompt_tokens_details")
     found = [_int(details.get("cached_tokens")) if isinstance(details, dict) else 0,
-             _int(usage.get("cache_read_input_tokens")), _int(usage.get("prompt_eval_cached_count"))]
-    extra = sum(c for c in found if c > pt)
-    return extra + _int(usage.get("cache_creation_input_tokens"))
+             _int(usage.get("cache_read_input_tokens")), _int(usage.get("prompt_eval_cached_count")),
+             _int(usage.get("cache_creation_input_tokens"))]
+    big = max(found)
+    return big if big > pt else 0
 
 
 def cut_reason(*, prompt_tokens: int | None, completion_tokens: int | None, cached_tokens: int,

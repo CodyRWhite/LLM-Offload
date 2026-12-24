@@ -111,9 +111,10 @@ class RouterCfg(BaseModel):
     # Order in which the groups that fit a job are tried: "list" = as written in models.*,
     # "smallest_fit" = smallest context first, so small jobs leave the big servers free.
     route: Literal["list", "smallest_fit"] = "list"
-    chars_per_token: float = 3.5       # to estimate prompt/output size from text (letters, digits, spaces)
-    # true: ASCII punctuation counts 0.7 token and a non-ASCII character 1 token, so JSON, dense code and
-    # non-English text are not under-estimated. false: plain length / chars_per_token as in older versions.
+    chars_per_token: float = 3.5       # to estimate prompt/output size from text (letters and spaces; digits, punctuation, non-ASCII and hash-like runs count more under dense_estimate)
+    # true: an ASCII digit counts 1 token (Qwen-family tokenizers split numbers into single digits), ASCII
+    # punctuation 0.7, a non-ASCII character 1, and a long space-free run with digits (hex, UUID, base64) 0.9 per
+    # character, so numbers, JSON, dense code and non-English text are not under-estimated. false: plain length / chars_per_token as in older versions.
     dense_estimate: bool = True
     # After a reply: treat it as coming from a shortened prompt (discard it) when the usage block shows it.
     # A text of N characters (runs of one repeated character counted as two) must be counted as at least
