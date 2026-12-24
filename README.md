@@ -31,7 +31,7 @@ Cloud tokens are expensive, and a lot of what an agent spends them on is routine
 
 - Three MCP tools: capacity check, edit, and a debug report.
 - Gateway-only: talks to a LiteLLM proxy (OpenAI-compatible API), never to the servers. LiteLLM picks the server inside a model group; every call is tagged so it shows up in LiteLLM's spend logs.
-- Capacity-aware admission control: a slot cap per process, named model groups for servers of different sizes (context size, largest file, concurrency and measured speed per group, jobs routed by size), a learned tokens/sec per group (EWMA) for wait estimates, a cooldown after the gateway says 429/503, and a model preference list per task. An optional lease service gives a limit shared across sessions.
+- Capacity-aware admission control: a slot cap per process, named model groups for servers of different sizes (context size, largest file, concurrency and measured speed per group, jobs routed by size), a learned tokens/sec per group (EWMA) for wait estimates, a cooldown after the gateway says 429/503, a model preference list per task, and optional effort routing (the job's `fallback_model` haiku, sonnet or opus picks the local tier). An optional lease service gives a limit shared across sessions.
 - Draft, deterministic validation, local critic, bounded retry, then flagging. Models return whole files and the server computes the diff itself.
 - Always flags what matters: code fences, shell commands, config blocks, hardware-sensitive patterns, every validator warning and critic issue.
 - Safe by construction: path allowlist, a sensitive-path deny-list (`.env`, keys, secrets folders), no links and no git-ignored files, nothing written if a file changed meanwhile, refuses protected branches (`main`/`integration` or your own patterns), keeps line endings and BOMs, never commits or pushes, holds no Anthropic API key.
@@ -140,6 +140,7 @@ Everything lives in one YAML file; relative paths resolve against the file's dir
 | `router` | `expected_tokens`, `default_tps` | Inputs to the wait estimate; `default_tps` (or `groups.<name>.tps`) seeds tokens/sec. With no seed a group starts usable and its speed is learned |
 | `router` | `min_sample_tokens`, `relearn_after_s` | Shortest reply that counts as a speed measurement, and when a learned speed that keeps a group out is forgotten |
 | `router` | `route`, `chars_per_token`, `context_reserve_tokens` | `route: smallest_fit` tries the smallest fitting group first (default `list` keeps your order); the other two size the fit estimate |
+| `router` | `effort` | Optional: `fallback_model` label to model groups, best first (for example `haiku: [small, medium]`). Off when not set. See [Effort routing](#effort-routing) |
 | `lease` | `url`, `token_env`, `ttl_s`, `fallback_slots`, `required` | Optional shared limit across sessions ([docs/LEASE-API.md](docs/LEASE-API.md)). Off by default. `required: true` makes jobs `busy` when the service cannot be used, instead of running under the local limit |
 | `pipeline` | `max_rounds`, `critic_enabled` | Draft rounds; critic on/off |
 | `pipeline` | `protected_branches` | Default `[main, integration]`; jobs refuse to run there. Names or patterns such as `release/*` |
@@ -176,6 +177,10 @@ router:
   queue_wait_s: 0
   cooldown_s: 30
   expected_tokens: {docs: 3000, code: 3000, critic: 800}
+  effort:                         # optional: fallback_model label -> groups, best first
+    haiku: [small, medium]
+    sonnet: [medium, large]
+    opus: [large]                 # [] = opus jobs are never offloaded
   # no default_tps needed: speeds are learned (seed with groups.<name>.tps or default_tps if you know them)
 
 pipeline:
@@ -214,7 +219,7 @@ The shipped file has more options and comments, including the complete `flag_pat
 | `offload_edit(...)` | `task` (`docs` or `code`), `brief`, `paths`, `repo`, `fallback_model`, `context_paths?`, `mode?` (`write` default, or `patch`), `job_id?`, `max_wait_s?` | `status` (`done`, `busy`, `failed`), `job_id`, `route`, `fallback_model`, `node`, `model`, `summary`, `diffstat`, `flagged[]`, `patch_path`, `rounds`, `critic`. A `done` job adds `critic_skipped` and `warning` when the critic could not run, `unbudgeted` when the lease service was unreachable, and `lease_lost` (with `unbudgeted`) when the shared slot was lost while the job ran. `busy`/`failed` add `reason`; `busy` adds `best_est_wait_s`; `failed` adds `retryable` |
 | `offload_report(job_id)` | `job_id` | The full telemetry record. Debug only |
 
-`fallback_model` is required: the cloud model you would run this job on yourself (and will, if this returns busy or failed), for example `haiku`, `sonnet` or `opus`. It is used for cost accounting only. Non-empty, at most 64 characters, `[A-Za-z0-9._:-]+`.
+`fallback_model` is required: the cloud model you would run this job on yourself (and will, if this returns busy or failed), for example `haiku`, `sonnet` or `opus`. It is the cost baseline and, with `router.effort` set, it also picks the local tier (see [Effort routing](#effort-routing)), so choose it by the effort the job needs. Non-empty, at most 64 characters, `[A-Za-z0-9._:-]+`.
 
 `paths` are the repo-relative files the model may change (nonexistent ones may be created). `context_paths` are read-only source-of-truth files. A path is read exactly as written: `./`, `//` and `..` are folded, `~`, `$HOME` and `*` are ordinary characters, and an odd spelling (white space around a name, a backslash, control or invisible characters, decomposed accents, an absolute path) is refused, never corrected. One job at a time works on a file; a second one for the same file returns `busy`. `repo` is an absolute path on a branch other than `main`/`integration`, with no uncommitted changes in `paths`.
 
@@ -247,7 +252,7 @@ The `job_id` and flag reasons above are illustrative. Review a flagged hunk with
 
 ## Telemetry and savings
 
-Every job, including `busy` and `failed` ones and requests that were cancelled (`route: cancelled`), writes one JSON record to each configured sink (a JSONL file by default, optionally an HTTP POST). Records are not returned to the orchestrator beyond the `job_id`. They carry names and counts only, never briefs or file content, plus optional `project` and `session` labels. JSONL appends are locked, so several processes can share one file; an `http` sink with `token_env` sends `Authorization: Bearer <token>` and is skipped (with a warning) if that variable is unset. A record carries the route, `fallback_model`, the node that served the first draft call (plus `nodes` if calls landed on several), model, `litellm_call_ids`, local tokens in and out per stage (from the gateway's `usage` block; `null` if it is missing), rounds, seconds, tokens/sec, flag and file counts, a counterfactual, and an estimated cloud overhead. `node` comes from the `x-litellm-model-api-base` response header and is `null` if the gateway does not send it. `local_cache` is always `null` because the gateway does not report KV-cache hits; local tokens cost nothing, so this does not affect savings.
+Every job, including `busy` and `failed` ones and requests that were cancelled (`route: cancelled`), writes one JSON record to each configured sink (a JSONL file by default, optionally an HTTP POST). Records are not returned to the orchestrator beyond the `job_id`. They carry names and counts only, never briefs or file content, plus optional `project` and `session` labels. JSONL appends are locked, so several processes can share one file; an `http` sink with `token_env` sends `Authorization: Bearer <token>` and is skipped (with a warning) if that variable is unset. A record carries the route, `fallback_model` (and `effort`, the `router.effort` label that picked the groups, only when that setting is used), the node that served the first draft call (plus `nodes` if calls landed on several), model, `litellm_call_ids`, local tokens in and out per stage (from the gateway's `usage` block; `null` if it is missing), rounds, seconds, tokens/sec, flag and file counts, a counterfactual, and an estimated cloud overhead. `node` comes from the `x-litellm-model-api-base` response header and is `null` if the gateway does not send it. `local_cache` is always `null` because the gateway does not report KV-cache hits; local tokens cost nothing, so this does not affect savings.
 
 The counterfactual estimates what a cloud subagent running the job's `fallback_model` would have spent on the **first successful draft round** (the cloud would not repeat the local model's mistakes):
 
@@ -264,7 +269,35 @@ cache_write = cache_write_tokens
 
 ## Server pool setup
 
-The reference setup is two or three Ollama servers of **different sizes**, for example a small older GPU, a mid-size one and a large one. Give each size its own LiteLLM model group (`small`, `medium`, `large` in the examples) and describe it under `groups:` in the offload config: the context window the server really runs with, the largest file it should be given, how many calls it can take at once, and (optionally) a starting speed. offload-mcp then sends each job only to groups it fits, tries them in your order (or smallest first), and never gives a server more concurrent calls than its `concurrency`. Do not mix servers of different sizes in one least-busy group.
+The reference setup is two or three Ollama servers of **different sizes**, for example a small older GPU, a mid-size one and a large one. Give each size its own LiteLLM model group (`small`, `medium`, `large` in the examples) and describe it under `groups:` in the offload config: the context window the server really runs with, the largest file it should be given, how many calls it can take at once, and (optionally) a starting speed. offload-mcp then sends each job only to groups it fits, tries them in your order (or smallest first), and never gives a server more concurrent calls than its `concurrency`. Do not mix servers of different sizes in one least-busy group; servers of equal size and the same model go in **one** LiteLLM group with `routing_strategy: least-busy`.
+
+With only two servers of nearly the same size, or no large one, leave `opus` empty in `router.effort` so such jobs stay in the cloud.
+
+### Effort routing
+
+Claude itself stays on its own plan; only the offloaded edits move. Each `offload_edit` names `fallback_model` (`haiku`, `sonnet` or `opus`: the cloud model that would otherwise do the job). With `router.effort` set, that label also picks the local tier:
+
+```yaml
+router:
+  effort:                  # label -> model groups, best first
+    haiku: [small, medium]
+    sonnet: [medium, large]
+    opus: [large]
+```
+
+Rules:
+
+- **Off by default.** Without `router.effort` nothing changes.
+- **Matching.** The plain label (case-insensitive) or a full model ID that contains exactly one label as a whole word part (`claude-haiku-x-y` is `haiku`; a name with two labels, or none, does not match). A label without an entry uses the task's normal list (`models.draft.docs` or `.code`) and is not marked with an effort.
+- **Combining with the task lists.** For a matched job the effort list replaces `models.draft.<task>`: both the choice and the order. A task whose own list is empty stays disabled. The critic list is unchanged.
+- **Checks still apply** to every group in the list: context size and `max_file_bytes` (the file read cap is the largest of the listed groups), `concurrency`, cooldown, `max_wait_s` and the lease. The lease request names only the groups that fit and are allowed.
+- **`route: smallest_fit`** only orders jobs without an effort list. An effort list is already written best first, so its order wins.
+- **No silent downgrade.** If none of the listed groups can take the job, it is not sent to another tier: too big gives `failed` (not retryable), too slow or full gives `busy`, as without the setting, and the orchestrator uses the cloud. The reason names the effort.
+- **Empty list** (`opus: []`): never local for that effort. The job returns `busy` at once with a reason saying to do it yourself; no call, no lease, no cooldown.
+- **Validation.** Group names must exist under `groups:` when that block is present (a typo fails at startup); label keys are lower-cased and repeated names removed.
+- **Visibility.** `offload_status` shows the mapping when set. Telemetry records carry `effort` and the spend-log metadata of draft calls carries `effort`, both only when a label matched (the schema number stays 2: the key is new and optional).
+
+The mapping lives in offload-mcp, not in LiteLLM, because only offload-mcp knows each group's context size and the size of the job. LiteLLM keeps plain named groups, with no Claude model names as aliases. Pointing Claude Code itself at the gateway is not part of this plan: Anthropic's documentation says routing Claude Code to non-Claude models through a gateway is not supported, and Remote Control does not work with a custom `ANTHROPIC_BASE_URL`.
 
 Apply `deploy/ollama.env` (or the systemd override `deploy/ollama-override.conf`) on each server and tune it for that server:
 
@@ -297,6 +330,7 @@ The step-by-step brief for the orchestrating agent (bring-up phases, measurement
 ## Offloading to local models
 - Docs phases (README, guides, changelogs, comments/docstrings) go to `offload_edit` with task="docs".
 - Pass **paths, never file contents**. Put source-of-truth files in context_paths.
+- Set `fallback_model` to the cloud model the job needs (haiku: mechanical, sonnet: needs judgement, opus: hard). With effort routing it also picks the local tier.
 - The brief must be self-contained: goal, audience, what to change, what not to touch, facts to use.
 - Batch: one docs job per feature merge, not per change.
 - On `done`: read `summary` + `diffstat`, then `git diff` only the flagged hunks. Fix or reject, then commit.

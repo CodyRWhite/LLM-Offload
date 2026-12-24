@@ -52,6 +52,17 @@ router:
     docs: 3000
     code: 3000
     critic: 800
+  # Optional effort routing: the job's fallback_model (haiku, sonnet, opus, or a full model ID holding one
+  # of them as a whole word) picks the draft groups, best first. The list REPLACES models.draft.<task> for
+  # that job (choice and order; `route` does not reorder it); size, context, concurrency, cooldown, wait and
+  # lease checks still apply to each group, the critic list is unchanged. A label without an entry uses
+  # the normal list. If no listed group can take the job it is busy/failed (never a weaker tier). An empty
+  # list means "never local": the job returns busy at once ("do it yourself"), without a cooldown.
+  # Names must exist under groups:. With only two similar servers, or no large one, leave opus empty.
+  # effort:
+  #   haiku: [small, medium]
+  #   sonnet: [medium, large]
+  #   opus: [large]
   # default_tps: {small: 25}            # old style seeds still work; a group with no known speed starts usable
   #                                     # (estimated wait 0) and its speed is learned from the first reply
 

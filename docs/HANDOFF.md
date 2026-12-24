@@ -13,7 +13,7 @@ Route documentation phases (and later simple code edits) through the `offload-mc
   - `offload_status()`: cheap capacity check (gateway up, free slots, estimated wait).
   - `offload_edit(task, brief, paths, repo, fallback_model, context_paths?, mode?, job_id?, max_wait_s?)`: draft → deterministic validation → local critic → retry → flag.
     - It writes edits to the working tree **uncommitted** (`mode="write"`) or to a patch file (`mode="patch"`). It never commits or pushes.
-    - `fallback_model` is **required**; see "Cost accounting" below.
+    - `fallback_model` is **required**; it is the cost baseline (see "Cost accounting" below) and, with effort routing, the local tier picker (`router.effort` in the offload config; PLAN.md section 4).
   - `offload_report(job_id)`: full telemetry record, for debugging only.
 - **Tagging:** every LiteLLM call offload-mcp makes carries:
   - `x-litellm-end-user-id: offload@<host>`
@@ -97,7 +97,11 @@ Add this to the orchestrator's CLAUDE.md (or equivalent) and keep it stable afte
 - **Before calling, pick the agent model exactly as you would for a cloud subagent doing
   this job** (by workload: Haiku for mechanical docs, Sonnet when the docs need judgement,
   Opus only for hard work). Pass it as `fallback_model`. That model is the cost baseline
-  for this job, and it's the model you'll use if the offload doesn't complete.
+  for this job, and it's the model you'll use if the offload doesn't complete. **It also
+  picks the local tier** when `router.effort` is set (by default haiku to the small group,
+  sonnet to medium, opus to large), so choose it by the effort the job needs, not by habit:
+  a harder job than the label says gets a weaker local model. If the reply is `busy` with
+  a reason saying the effort is not offloaded, just do the job yourself.
 - Log a dispatch line to session data before the call (see "Cost accounting").
 - Pass **paths, never file contents**. Put source-of-truth files in context_paths.
 - The brief must be self-contained: goal, audience, what to change, what not to touch,
@@ -176,6 +180,7 @@ When the bring-up and step 4 work (one nightly pulse ran with real data): PR you
   - whether `/health/liveliness` answers 200 without auth;
   - the `general_settings` key spellings in `deploy/litellm.config.yaml`;
   - whether the spend-logs metadata and tags headers actually land in the spend logs.
+- Effort routing (`router.effort`) is new and off until set. Check with the owner which groups each label maps to; with only two similar servers, or no large one, `opus` stays empty. Records and spend-log metadata gain an optional `effort` key only when a label matched (additive; the schema stays 2, so ignore unknown keys).
 - The telemetry schema is version 2: it adds `fallback_model`, `nodes`, `litellm_call_ids` and `call_log`. Token fields are `null` when LiteLLM returns no `usage`; treat those jobs as unpriced in the nightly pulse.
 - Per-user rows from Open WebUI: one upstream LiteLLM issue reported the forwarded user missing from the spend logs. Confirm with one test chat before relying on it.
 - The prompts haven't been tuned on real Qwen output. Check the first 5 drafts carefully.
