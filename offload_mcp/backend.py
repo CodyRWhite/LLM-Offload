@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import socket
 import time
 from dataclasses import dataclass
@@ -27,6 +28,8 @@ H_MODEL_ID = "x-litellm-model-id"
 H_DURATION = "x-litellm-response-duration-ms"
 H_CALL_ID = "x-litellm-call-id"
 BODY_LIMIT = 300
+_CONTEXT_RE = re.compile(r"context[ _-]?(length|window)|maximum context|too many tokens|input is too long|"
+                         r"prompt is too long|exceeds? the (maximum|max) ", re.IGNORECASE)
 
 
 class BackendError(Exception):
@@ -35,6 +38,14 @@ class BackendError(Exception):
 
 class BusyError(BackendError):
     """Gateway answered 429 or 503 (no capacity)."""
+
+    def __init__(self, msg: str, retry_after_s: float | None = None) -> None:
+        super().__init__(msg)
+        self.retry_after_s = retry_after_s
+
+
+class ContextTooLargeError(BackendError):
+    """400/413: the prompt does not fit this group's context window. Another (larger) group may take it."""
 
 
 class GatewayDownError(BackendError):
@@ -71,6 +82,7 @@ class ChatResult:
     duration_ms: float | None = None   # x-litellm-response-duration-ms
     call_id: str | None = None
     wall_s: float = 0.0
+    finish_reason: str | None = None   # "stop", "length" (cut off by the token limit), ...
 
 
 def default_end_user_id() -> str:
@@ -82,6 +94,15 @@ def _node_host(api_base: str | None) -> str | None:
         return None
     u = urlparse(api_base if "//" in api_base else "//" + api_base)
     return u.hostname or None
+
+
+def _retry_after(value: str | None) -> float | None:
+    """Seconds from a Retry-After header; HTTP-dates and garbage give None."""
+    try:
+        v = float(value) if value is not None else None
+    except ValueError:
+        return None
+    return v if v is not None and v >= 0 else None
 
 
 def _opt_int(v: Any) -> int | None:
@@ -151,7 +172,10 @@ class GatewayBackend:
         wall = time.monotonic() - t0
         code = resp.status_code
         if code in (429, 503):
-            raise BusyError(f"{model}: HTTP {code}")
+            raise BusyError(f"{model}: HTTP {code}", _retry_after(resp.headers.get("retry-after")))
+        if code in (400, 413) and _CONTEXT_RE.search(resp.text[:2000]):
+            raise ContextTooLargeError(f"{model}: prompt does not fit the context window "
+                                       f"(HTTP {code}: {resp.text[:BODY_LIMIT]})")
         if 400 <= code < 500:
             raise JobFailedError(f"gateway rejected the request: HTTP {code} for model {model}: "
                                  f"{resp.text[:BODY_LIMIT]}")
@@ -160,6 +184,7 @@ class GatewayBackend:
         try:
             data = resp.json()
             text = data["choices"][0]["message"]["content"]
+            finish = data["choices"][0].get("finish_reason")
         except (ValueError, KeyError, IndexError, TypeError) as e:
             raise BackendError(f"{url}: malformed completion response ({type(e).__name__})") from e
 
@@ -178,4 +203,5 @@ class GatewayBackend:
             text=text or "", model=model, prompt_tokens=pt, completion_tokens=ct,
             node=_node_host(h.get(H_NODE)), model_id=h.get(H_MODEL_ID), duration_ms=duration_ms,
             call_id=h.get(H_CALL_ID), wall_s=wall,
+            finish_reason=finish if isinstance(finish, str) else None,
         )

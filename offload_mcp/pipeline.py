@@ -12,8 +12,8 @@ from pathlib import Path
 from typing import Any
 
 from . import gitops
-from .backend import (BackendError, BusyError, CallMeta, ChatResult, GatewayBackend, GatewayDownError,
-                      JobFailedError)
+from .backend import (BackendError, BusyError, CallMeta, ChatResult, ContextTooLargeError, GatewayBackend,
+                      GatewayDownError, JobFailedError)
 from .config import Config
 from .flags import compute_flags, file_patch
 from .lease import LeaseBusy, LeaseClient
@@ -167,6 +167,8 @@ class Pipeline:
                 busy: list[str] = []
                 broken: list[str] = []
                 full: list[str] = []
+                too_big: list[str] = []
+                retry_after: float | None = None
                 for model in slot.models:
                     if not self.router.begin_call(model):    # filled up since we were admitted
                         full.append(model)
@@ -176,6 +178,11 @@ class Pipeline:
                     except BusyError as e:
                         log.warning("%s call: %s", stage, e)
                         busy.append(model)
+                        retry_after = max(retry_after or 0.0, e.retry_after_s or 0.0) or None
+                        continue
+                    except ContextTooLargeError as e:
+                        log.warning("%s call on %s: %s", stage, model, e)
+                        too_big.append(model)
                         continue
                     except GatewayDownError as e:
                         self.router.cooldown()
@@ -188,14 +195,20 @@ class Pipeline:
                         continue
                     finally:
                         self.router.end_call(model)
-                    self.router.record_result(model, res.completion_tokens, res.duration_ms, res.wall_s)
+                    ct = res.completion_tokens
+                    if ct is None:     # no usage block: estimate from the text, only to learn the speed
+                        ct = max(1, int(len(res.text) / self.cfg.router.chars_per_token))
+                    self.router.record_result(model, ct, res.duration_ms, res.wall_s)
                     return model, res
                 if busy:
-                    self.router.cooldown()
+                    self.router.cooldown(retry_after)
                     why = "gateway busy (429/503) for " + ", ".join(busy)
                     if broken:
                         why += "; errors from " + "; ".join(broken)
                     raise self._unavailable(job, why)
+                if too_big and not (busy or broken or full):
+                    raise _Stop("failed", "the prompt does not fit the context window of any model group ("
+                                + ", ".join(too_big) + ")", False)
                 if full and not broken:      # our own concurrency limit, not a gateway signal: no cooldown
                     raise self._unavailable(job, "at the concurrency limit: " + ", ".join(full))
                 raise _Stop("failed", "gateway error from every model group: " + "; ".join(broken)[:300], True)
@@ -273,6 +286,10 @@ class Pipeline:
                     job.calls.append(stat)
                     draft = parse_draft(res.text)
                     errs = list(draft.errors)
+                    if res.finish_reason == "length":
+                        errs.append("your previous output was cut off (it hit max_tokens or the context limit). "
+                                    "Output only the files you change, keep every FILE block complete and end "
+                                    "each one with <<<END>>>")
                     files: dict[str, str] = {}
                     warnings = []
                     if draft.files:

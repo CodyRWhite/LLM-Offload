@@ -20,6 +20,7 @@ from .backend import GatewayBackend
 from .config import Config
 
 log = logging.getLogger("offload.router")
+MAX_RETRY_AFTER_S = 300.0
 
 
 class NoCapacityError(Exception):
@@ -58,9 +59,13 @@ class Router:
     def in_cooldown(self) -> bool:
         return self.cooldown_remaining() > 0
 
-    def cooldown(self) -> None:
-        self.cooldown_until = self.clock() + self.cfg.router.cooldown_s
-        log.warning("gateway busy or unreachable; new jobs return busy for %.0fs", self.cfg.router.cooldown_s)
+    def cooldown(self, retry_after_s: float | None = None) -> None:
+        """Start the cooldown: cooldown_s, or the gateway's Retry-After if that is longer (capped)."""
+        secs = self.cfg.router.cooldown_s
+        if retry_after_s:
+            secs = max(secs, min(retry_after_s, MAX_RETRY_AFTER_S))
+        self.cooldown_until = max(self.cooldown_until, self.clock() + secs)
+        log.warning("gateway busy or unreachable; new jobs return busy for %.0fs", secs)
 
     def get_tps(self, model: str) -> float | None:
         """Learned tokens/sec, else the configured seed, else None (speed not known yet)."""

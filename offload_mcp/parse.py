@@ -19,8 +19,34 @@ class Draft:
     errors: list[str] = field(default_factory=list)
 
 
+_FILE_MARK = re.compile(r"^[ \t]*<<<FILE\b", re.MULTILINE)
+
+
 def strip_think(text: str) -> str:
-    return _THINK.sub("", text)
+    """Remove a reasoning prefix (Qwen3 style) and keep the answer.
+
+    Handles `<think>...</think>` blocks, a reply that starts mid-reasoning and only has the closing
+    `</think>` (the chat template already opened the tag), and reasoning cut off by the token limit
+    (an unclosed `<think>`: nothing is left). Only the part before the first `<<<FILE` marker is
+    treated as reasoning, so a file body that documents these tags is left alone."""
+    t = text
+    while True:                                   # leading blocks
+        st = t.lstrip()
+        if not st[:7].lower() == "<think>":
+            break
+        end = st.lower().find("</think>")
+        if end < 0:
+            return ""                             # reasoning never finished: there is no answer
+        t = st[end + 8:]
+    st = t.lstrip()
+    if not _FILE_MARK.match(st):
+        low = st.lower()
+        close = low.find("</think>")
+        if close >= 0 and "<think>" not in low[:close]:
+            st = st[close + 8:]                   # orphan closing tag: everything before it is reasoning
+    m = _FILE_MARK.search(st)
+    head, tail = (st[:m.start()], st[m.start():]) if m else (st, "")
+    return _THINK.sub("", head) + tail
 
 
 def parse_draft(text: str) -> Draft:

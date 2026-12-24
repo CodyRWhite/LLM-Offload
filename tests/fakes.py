@@ -23,6 +23,8 @@ class FakeGateway:
         self.nodes = ["http://dgx1:11434"]      # x-litellm-model-api-base, cycled per call
         self.send_headers = True
         self.duration_ms: int | None = 2000     # -> 50 tps
+        self.error_body: Any = None             # body for forced error statuses (dict -> JSON, str -> text)
+        self.error_headers: dict[str, str] = {}
         self._ids = itertools.count(1)
         self._node_cycle = 0
 
@@ -39,7 +41,10 @@ class FakeGateway:
         self.chat_calls.append(payload)
         status = self.status_by_model.get(payload["model"], self.status_chat)
         if status != 200:
-            return httpx.Response(status, text="gateway says no: " + "x" * 1000)
+            if isinstance(self.error_body, dict):
+                return httpx.Response(status, json=self.error_body, headers=self.error_headers)
+            return httpx.Response(status, text=self.error_body or "gateway says no: " + "x" * 1000,
+                                  headers=self.error_headers)
         r = self.responses.pop(0) if self.responses else self.default_response
         if callable(r):
             r = r(payload)
