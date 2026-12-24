@@ -70,7 +70,8 @@ def create_server(config: Optional[Config] = None, config_path: Optional[str] = 
         model may change (nonexistent ones may be created; nothing else can be touched). context_paths:
         read-only source-of-truth files. repo: absolute repo path; it must be on a branch that is not
         protected (main/integration by default) with no uncommitted changes in `paths`. Secrets (.env,
-        keys, secrets folders and the like) are refused in both lists: do not pass them.
+        keys, secrets folders and the like) and git-ignored files are refused in both lists, and links
+        in `paths`: do not pass them. Write paths plainly, with '/', no surrounding spaces.
         fallback_model: the cloud model you would run this job on yourself (and will, if this returns
         busy or failed). Used for cost accounting.
         mode=write (default) writes the edits to the working tree, uncommitted. mode=patch writes

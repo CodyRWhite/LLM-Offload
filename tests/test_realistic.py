@@ -176,9 +176,10 @@ def test_missing_or_partial_usage_does_not_break_a_job(repo, tmp_path, usage):
 
 def test_speed_is_still_learned_when_usage_is_missing(repo, tmp_path):
     gw = FakeGateway()
-    gw.duration_ms = 4000
-    gw.responses = [litellm_body(GOOD, usage=False), litellm_body("[]", usage=False)]
+    gw.duration_ms = 30000
+    long = GOOD.replace("a new sentence.", "a new sentence." + " And one more fact." * 150)
+    gw.responses = [litellm_body(long, usage=False), litellm_body("[]", usage=False)]
     cfg, p = build(tmp_path, gw)
     go(p, repo)
     tps = p.router.get_tps("qwen3-coder-next")
-    assert tps is not None and 10 < tps < 100         # about len(text)/3.5 tokens over 4 s
+    assert tps is not None and 10 < tps < 100         # about len(text)/3.5 tokens over 30 s

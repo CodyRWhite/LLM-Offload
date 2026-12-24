@@ -11,17 +11,20 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import anyio
+
 from . import gitops
 from .backend import (BackendError, BusyError, CallMeta, ChatResult, ContextTooLargeError, GatewayBackend,
                       GatewayDownError, JobFailedError)
 from .config import Config
 from .flags import compute_flags, file_patch
-from .lease import LeaseBusy, LeaseClient
-from .parse import parse_draft, parse_issues
+from .lease import LeaseBusy, LeaseClient, LeaseHandle, LeaseRejected
+from .parse import has_markers, parse_draft, parse_issues
+from .paths import PathError, canonical_path
 from .prompts import build_critic_messages, build_draft_messages, issues_to_errors
 from .router import NoCapacityError, Router
 from .telemetry import CallStat, Telemetry, build_record
-from .validate import norm_path, validate
+from .validate import validate
 
 log = logging.getLogger("offload.pipeline")
 
@@ -46,7 +49,8 @@ class _Job:
     files: int = 0
     critic: str = "none"          # ran | skipped | off | none (no changes to review)
     critic_note: str = ""
-    budget: str | None = None     # leased | unbudgeted | None (no lease service configured)
+    budget: str | None = None     # leased | lost | unbudgeted | None (no lease service configured)
+    lease: LeaseHandle | None = None
 
     @property
     def node(self) -> str | None:
@@ -77,6 +81,7 @@ class Pipeline:
                  leases: LeaseClient | None = None) -> None:
         self.cfg, self.backend, self.router, self.telemetry = cfg, backend, router, telemetry
         self.leases = leases or LeaseClient(cfg.lease)
+        self._targets: set[str] = set()    # files that a running job of this process may write
 
     # ------------------------------------------------------------------ public
     async def run(self, *, task: str, brief: str, paths: list[str], repo: str,
@@ -97,22 +102,36 @@ class Pipeline:
                                          mode, max_wait_s)
         except _Stop as s:
             result = self._stopped(job, job_id, s)
-        except gitops.GitOpsError as e:
+        except gitops.ChangedError as e:
+            result = self._stopped(job, job_id, _Stop("failed", e.reason, True))
+        except (gitops.GitOpsError, PathError) as e:
             result = self._stopped(job, job_id, _Stop("failed", e.reason, False))
+        except asyncio.CancelledError:
+            # The caller gave up, but what the job spent still counts.
+            await self._record(job, task, self._stopped(job, job_id, _Stop("cancelled", "the request was cancelled")),
+                               args_chars)
+            raise
         except Exception as e:   # never let one job take the server down
             log.exception("job %s crashed", job_id)
             result = self._stopped(job, job_id, _Stop("failed", f"internal error: {type(e).__name__}: {e}", False))
-        if job.budget == "unbudgeted":
-            result["unbudgeted"] = True    # lease service was unreachable: only the local fallback limit applied
-        route = result["route"]
+        await self._record(job, task, result, args_chars)
+        return result
+
+    async def _record(self, job: _Job, task: str, result: dict[str, Any], args_chars: int) -> None:
+        """Say in the result how the shared limit was kept, then write the usage record."""
+        if job.lease and job.lease.lost:
+            job.budget = "lost"
+            result["lease_lost"] = True    # the slot may have gone to another job before this one ended
+        if job.budget in ("unbudgeted", "lost"):
+            result["unbudgeted"] = True    # not (or not all the time) under the shared limit
         record = build_record(
-            job_id=job_id, task=task, route=route, fallback_model=job.fallback_model, model=result.get("model"),
+            job_id=job.job_id, task=task, route=result["route"], fallback_model=job.fallback_model, model=result.get("model"),
             calls=job.calls, rounds=job.rounds, successful_draft=job.successful_draft,
             cf=self.cfg.telemetry.counterfactual, prices=self.telemetry.prices, flags=job.flags,
             files=job.files, args_chars=args_chars, result_chars=len(json.dumps(result)),
             critic=result.get("critic"), budget=job.budget)
-        await self.telemetry.emit(record)
-        return result
+        with anyio.CancelScope(shield=True):    # a cancelled request would cancel this too; the sinks have time limits
+            await self.telemetry.emit(record)
 
     # ------------------------------------------------------------------ results
     def _stopped(self, job: _Job, job_id: str, s: _Stop) -> dict[str, Any]:
@@ -151,7 +170,7 @@ class Pipeline:
 
     async def _llm(self, job: _Job, stage: str, kind: str, models: list[str],
                    messages: list[dict[str, str]], max_wait_s: float | None, *,
-                   out_tokens: float = 0.0, file_bytes: int = 0) -> tuple[str, ChatResult]:
+                   out_tokens: float = 0.0, file_bytes: int = 0, bound: bool = False) -> tuple[str, ChatResult]:
         """One chat call through the gateway. Tries each admissible model group in order.
 
         429/503 (no capacity) and 5xx or malformed replies (that group's servers are failing) both
@@ -159,7 +178,8 @@ class Pipeline:
         A 5xx is not a capacity signal, so it never starts the cooldown. When every group failed:
         any 429/503 among them -> cooldown and busy; only errors -> failed, retryable. A connection
         failure stops at once (all groups share the gateway), and so does a 4xx (the request itself
-        is wrong)."""
+        is wrong). `bound`: a lease names the only group this job may use, so its 429 says nothing
+        about the others and starts no cooldown."""
         meta = CallMeta(job.job_id, job.task, stage, job.rounds, job.fallback_model)
         models = self._fit(models, messages, out_tokens, file_bytes)
         try:
@@ -198,10 +218,11 @@ class Pipeline:
                     ct = res.completion_tokens
                     if ct is None:     # no usage block: estimate from the text, only to learn the speed
                         ct = max(1, int(len(res.text) / self.cfg.router.chars_per_token))
-                    self.router.record_result(model, ct, res.duration_ms, res.wall_s)
+                    self.router.record_result(model, ct, res.duration_ms, res.wall_s, kind)
                     return model, res
                 if busy:
-                    self.router.cooldown(retry_after)
+                    if not bound:
+                        self.router.cooldown(retry_after)
                     why = "gateway busy (429/503) for " + ", ".join(busy)
                     if broken:
                         why += "; errors from " + "; ".join(broken)
@@ -234,10 +255,27 @@ class Pipeline:
             raise _Stop("failed", "paths is empty", False)
         gitops.validate_job_id(job_id)
         root: Path = await asyncio.to_thread(gitops.resolve_repo, repo)
-        allowed = list(dict.fromkeys(norm_path(p) for p in paths))
-        ctx_paths = [p for p in dict.fromkeys(norm_path(p) for p in context_paths) if p not in allowed]
+        allowed = list(dict.fromkeys(canonical_path(p) for p in paths))
+        ctx_paths = [p for p in dict.fromkeys(canonical_path(p) for p in context_paths) if p not in allowed]
+        # One job per file at a time: two results for one file would overwrite each other.
+        claim = {str(root / p).casefold() for p in allowed}
+        taken = [p for p in allowed if str(root / p).casefold() in self._targets]
+        if taken:
+            raise _Stop("busy", "another offload job in this session is working on " + ", ".join(taken[:5]))
+        self._targets |= claim
+        try:
+            return await self._work(job, job_id, task, brief, root, allowed, ctx_paths, mode, max_wait_s)
+        finally:
+            self._targets -= claim
+
+    async def _work(self, job: _Job, job_id: str, task: str, brief: str, root: Path, allowed: list[str],
+                    ctx_paths: list[str], mode: str, max_wait_s: float | None) -> dict[str, Any]:
+        pc = self.cfg.pipeline
         await asyncio.to_thread(gitops.check_denied, root, [*allowed, *ctx_paths], pc.deny_list())
+        await asyncio.to_thread(gitops.check_links, root, allowed, ctx_paths)
         await asyncio.to_thread(gitops.check_preconditions, root, allowed, pc.protected_branches)
+        if not pc.allow_ignored_context:
+            await asyncio.to_thread(gitops.check_context_not_ignored, root, ctx_paths)
 
         draft_models = self.cfg.models.draft.get(task) or []
         if not draft_models:
@@ -245,14 +283,16 @@ class Pipeline:
         # largest file any candidate group accepts; each call is then narrowed to the groups that fit
         read_cap = max(self.cfg.group_max_file_bytes(m) for m in draft_models)
 
+        before: dict[str, bytes | None] = {}    # the targets as read, compared again before writing
+
         def load() -> tuple[dict[str, str | None], dict[str, str], dict[str, gitops.TextFormat]]:
             origs: dict[str, str | None] = {}
             fmts: dict[str, gitops.TextFormat] = {}
             for p in allowed:
-                got = gitops.read_file(root, p, read_cap)
-                origs[p] = None if got is None else got[0]
-                if got is not None:
-                    fmts[p] = got[1]
+                before[p] = data = gitops.read_bytes(root, p, read_cap)
+                origs[p] = None
+                if data is not None:
+                    origs[p], fmts[p] = gitops.decode_text(data, p)
             ctx: dict[str, str] = {}
             for p in ctx_paths:
                 t = gitops.read_text(root, p, read_cap)
@@ -262,6 +302,10 @@ class Pipeline:
             return origs, ctx, fmts
 
         originals, context, formats = await asyncio.to_thread(load)
+        marked = [p for p, t in originals.items() if t and has_markers(t)]
+        if marked:
+            raise _Stop("failed", "the file contains the markers (<<<FILE ...>>>, <<<END>>>) that separate files in a model's "
+                        "answer, so it cannot be edited here; use a cloud subagent: " + ", ".join(marked[:5]), False)
         file_bytes = max((len(t.encode("utf-8")) for t in [*(o for o in originals.values() if o), *context.values()]),
                          default=0)
         target_tokens = sum(len(o) for o in originals.values() if o) / self.cfg.router.chars_per_token
@@ -269,19 +313,26 @@ class Pipeline:
         est_tokens = int(sum(len(t) for t in [brief, *context.values(), *(o for o in originals.values() if o)])
                          / self.cfg.router.chars_per_token + target_tokens * 1.15
                          + self.cfg.router.context_reserve_tokens)
+        # Ask only for groups that can take the job: the service may reserve a slot on any of them.
+        first = build_draft_messages(task=task, brief=brief, allowed_paths=allowed, context=context, targets=originals)
+        draft_models = self._fit(draft_models, first, target_tokens * 1.15, file_bytes)
+        groups = self.router.ready(task, draft_models, max_wait_s) or draft_models
         try:
-            async with self.leases.hold(job_id=job_id, task=task, groups=draft_models, est_tokens=est_tokens,
+            async with self.leases.hold(job_id=job_id, task=task, groups=groups, est_tokens=est_tokens,
                                         **self.telemetry.labels()) as lease:
+                job.lease = lease
                 job.budget = None if lease.mode == "off" else lease.mode
-                if lease.group in draft_models:     # the service pinned a group: try it first
-                    draft_models = [lease.group, *(m for m in draft_models if m != lease.group)]
+                if lease.mode == "leased":     # the job holds a slot there and nowhere else
+                    draft_models = [lease.group] if lease.group else groups
                 errors: list[str] | None = None
                 for rnd in range(1, pc.max_rounds + 1):
                     job.rounds = rnd
+                    self._check_lease(lease)
                     msgs = build_draft_messages(task=task, brief=brief, allowed_paths=allowed, context=context,
                                                 targets=originals, errors=errors)
                     model, res = await self._llm(job, "draft", task, draft_models, msgs, max_wait_s,
-                                                 out_tokens=target_tokens * 1.15, file_bytes=file_bytes)
+                                                 out_tokens=target_tokens * 1.15, file_bytes=file_bytes,
+                                                 bound=lease.group is not None)
                     stat = self._stat("draft", model, res, rnd)
                     job.calls.append(stat)
                     draft = parse_draft(res.text)
@@ -309,6 +360,7 @@ class Pipeline:
                     if changes and not pc.critic_enabled:
                         job.critic = "off"
                     if changes and pc.critic_enabled:
+                        self._check_lease(lease)
                         issues_or_note = await self._critic(job, task, brief, context, changes, max_wait_s)
                         if isinstance(issues_or_note, str):
                             job.critic, job.critic_note = "skipped", issues_or_note
@@ -323,14 +375,22 @@ class Pipeline:
                                                 + "; ".join(i["issue"] for i in high)[:300], False)
                                 errors = issues_to_errors(high)
                                 continue
-                    job.successful_draft = stat
                     job.model = model
-                    return await self._finish(job, root, job_id, mode, allowed, draft.summary, changes,
-                                              warnings, issues, extra, formats)
+                    result = await self._finish(job, root, job_id, mode, allowed, draft.summary, changes,
+                                                warnings, issues, extra, formats, before)
+                    job.successful_draft = stat     # only now: a result that was not written saved nothing
+                    return result
                 raise _Stop("failed", f"no valid draft after {pc.max_rounds} rounds: " + "; ".join((errors or [])[:3]), False)
 
         except LeaseBusy as lb:
             raise _Stop("busy", lb.reason, best_est_wait_s=lb.retry_after_s) from None
+        except LeaseRejected as lr:
+            raise _Stop("failed", lr.reason, False) from None
+
+    @staticmethod
+    def _check_lease(lease: LeaseHandle) -> None:
+        if lease.rejected:
+            raise lease.rejected
 
     async def _critic(self, job: _Job, task: str, brief: str, context: dict[str, str],
                       changes: dict[str, tuple[str | None, str]], max_wait_s: float | None) -> list[dict] | str:
@@ -354,12 +414,15 @@ class Pipeline:
     async def _finish(self, job: _Job, root: Path, job_id: str, mode: str, allowed: list[str], summary: str,
                       changes: dict[str, tuple[str | None, str]], warnings: list, issues: list[dict],
                       extra: list[tuple[str, str]],
-                      formats: dict[str, gitops.TextFormat]) -> dict[str, Any]:
+                      formats: dict[str, gitops.TextFormat], before: dict[str, bytes | None]) -> dict[str, Any]:
         pc = self.cfg.pipeline
         flags = compute_flags(changes, warnings, issues, pc, extra)
         job.flags, job.files = len(flags), len(changes)
         patch_path = None
         if changes:
+            await asyncio.to_thread(gitops.check_unchanged, root, before)
+            # the branch or the state of the files in git may have changed too
+            await asyncio.to_thread(gitops.check_preconditions, root, allowed, pc.protected_branches)
             if mode == "patch":
                 # the patch must match the bytes on disk (CRLF, BOM), or `git apply` rejects it
                 def raw(p: str, t: str | None) -> str | None:
@@ -367,8 +430,11 @@ class Pipeline:
                 text = "".join(file_patch(p, raw(p, o), raw(p, n)) for p, (o, n) in changes.items())
                 patch_path = await asyncio.to_thread(gitops.write_patch, root, job_id, text)
             else:
-                await asyncio.to_thread(gitops.apply_write, root, {p: n for p, (_o, n) in changes.items()}, allowed, formats)
-            diffstat = await asyncio.to_thread(gitops.diffstat, root, changes, mode)
+                # Shielded: a cancelled wait would leave the thread writing after the file is free again.
+                with anyio.CancelScope(shield=True):
+                    await asyncio.to_thread(gitops.apply_write, root, {p: n for p, (_o, n) in changes.items()}, allowed,
+                                            formats, before)
+            diffstat = gitops.diffstat(changes)
         else:
             diffstat = "no changes"
         summary = (summary or f"Updated {len(changes)} file(s)").strip()[:pc.max_summary_chars]

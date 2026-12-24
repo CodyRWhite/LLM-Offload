@@ -50,3 +50,24 @@ def test_think_stripped_and_issues():
     iss = parse_issues('Here: [{"file":"a","quote":"q","issue":"i","severity":"HIGH"}]')
     assert iss[0]["severity"] == "high"
     assert parse_issues("nope") is None
+
+
+# ---- markers and think tags inside file bodies ----
+def test_an_end_marker_inside_a_body_is_an_error_not_a_shorter_file():
+    for body in ("Blocks end with:\n\n<<<END>>>\n\nThe rest must not be lost.", "close each one with <<<END>>>\nThe rest."):
+        d = parse_draft(f"<<<FILE a.md>>>\n{body}\n<<<END>>>\nSUMMARY: s\n")
+        assert d.errors and "<<<END>>>" in d.errors[0]
+
+
+def test_a_whole_example_block_inside_a_body_is_an_error():
+    assert parse_draft("<<<FILE a.md>>>\nLike this:\n<<<FILE x>>>\ny\n<<<END>>>\nrest\n<<<END>>>\n").errors
+
+
+def test_a_think_tag_in_a_body_after_a_summary_line_is_content():
+    d = parse_draft("SUMMARY: s\n<<<FILE a.md>>>\nReasoning ends with </think> here.\n<<<END>>>\n")
+    assert d.errors == [] and d.files == {"a.md": "Reasoning ends with </think> here.\n"} and d.summary == "s"
+
+
+def test_reasoning_that_mentions_an_open_marker_is_still_removed():
+    d = parse_draft("I start with\n<<<FILE a.md>>>\nand so on.\n</think>\n<<<FILE a.md>>>\nx\n<<<END>>>\n")
+    assert d.errors == [] and d.files == {"a.md": "x\n"}

@@ -45,7 +45,9 @@ class Router:
         self.clock = clock
         self.inflight = 0
         self.inflight_by_group: dict[str, int] = {}
-        self.tps: dict[str, float] = {}
+        self.tps: dict[str, float] = {}             # learned speed per group
+        self.tps_at: dict[str, float] = {}          # when its last sample came in
+        self.critic_tokens: float | None = None     # learned length of a critic reply
         self.cooldown_until = 0.0
 
     # ---- state helpers ------------------------------------------------
@@ -112,13 +114,26 @@ class Router:
                                     self.cfg.group(m).context_tokens else float("inf")))
         return out
 
+    def ready(self, kind: str, models: list[str], max_wait_s: float | None = None) -> list[str]:
+        """Those of `models` that would be admitted right now."""
+        limit = self.cfg.router.max_wait_s if max_wait_s is None else max_wait_s
+        self.forget_stale_exclusions(kind, models, limit)
+        return [m for m in models if not self.group_full(m) and self.est_wait(m, kind) <= limit]
+
     def record_result(self, model: str, completion_tokens: int | None, duration_ms: float | None,
-                      wall_s: float) -> None:
+                      wall_s: float, kind: str | None = None) -> None:
         """Fold one completed call into the model's tokens/sec EWMA.
 
-        Uses the gateway's response-duration header; falls back to wall time.
+        Uses the gateway's response-duration header; falls back to wall time. Short replies are left
+        out: "[]" after four seconds is not a speed of half a token per second.
         """
         if not completion_tokens or completion_tokens <= 0:
+            return
+        if kind == "critic":
+            a = self.cfg.router.ewma_alpha
+            self.critic_tokens = (float(completion_tokens) if self.critic_tokens is None
+                                  else a * completion_tokens + (1 - a) * self.critic_tokens)
+        if completion_tokens < self.cfg.router.min_sample_tokens:
             return
         secs = duration_ms / 1000.0 if duration_ms and duration_ms > 0 else wall_s
         if secs <= 0:
@@ -127,6 +142,16 @@ class Router:
         a = self.cfg.router.ewma_alpha
         prev = self.tps.get(model)
         self.tps[model] = obs if prev is None else a * obs + (1 - a) * prev
+        self.tps_at[model] = self.clock()
+
+    def forget_stale_exclusions(self, kind: str, models: list[str], max_wait_s: float) -> None:
+        """Drop a learned speed that keeps a group out and is older than relearn_after_s. An excluded
+        group is never called, so without this it could never show that it has recovered."""
+        for m in models:
+            if m in self.tps and self.est_wait(m, kind) > max_wait_s:
+                if self.clock() - self.tps_at.setdefault(m, self.clock()) >= self.cfg.router.relearn_after_s:
+                    del self.tps[m], self.tps_at[m]
+                    log.info("forgot the measured speed of %s; it gets another try", m)
 
     def est_wait(self, model: str, kind: str) -> float:
         """Estimated seconds for one more call. An unknown speed gives 0: the model starts usable
@@ -135,6 +160,8 @@ class Router:
         if tps is None:
             return 0.0
         exp = self.cfg.router.expected_tokens.get(kind, 3000.0)
+        if kind == "critic" and self.critic_tokens is not None:
+            exp = min(exp, self.critic_tokens)      # only ever shortens the wait
         # a configured group is a separate set of servers: its own queue counts, not the whole process
         g = self.cfg.group(model)
         queue = self.group_inflight(model) if g else self.inflight
@@ -153,6 +180,7 @@ class Router:
         if not free:
             return None, "every model group that fits is at its concurrency limit", None
         models = free
+        self.forget_stale_exclusions(kind, models, max_wait_s)
         ests = [(m, self.est_wait(m, kind)) for m in models]
         best = min(e for _m, e in ests)
         ok = [m for m, e in ests if e <= max_wait_s]
@@ -196,6 +224,9 @@ class Router:
                 kinds.setdefault(n, task)
         for n in m.critic:
             kinds.setdefault(n, "critic")
+        for n, k in kinds.items():
+            self.forget_stale_exclusions(k, [n], self.cfg.router.max_wait_s)
+
         def entry(n: str, k: str) -> dict:
             t = self.get_tps(n)
             e: dict = {"tps": None if t is None else round(t, 1), "est_wait_s": round(self.est_wait(n, k), 1)}

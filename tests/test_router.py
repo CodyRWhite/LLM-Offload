@@ -106,11 +106,11 @@ def test_queue_wait_polls_until_slot_frees():
 def test_ewma_prefers_gateway_duration_over_wall_time():
     cfg, r, _ = build()
     assert r.get_tps("qwen3-coder-next") == 30                       # seeded default
-    r.record_result("qwen3-coder-next", 100, 2000.0, wall_s=50.0)    # header: 50 tps
+    r.record_result("qwen3-coder-next", 1000, 20000.0, wall_s=50.0)    # header: 50 tps
     assert r.get_tps("qwen3-coder-next") == 50
-    r.record_result("qwen3-coder-next", 100, 10000.0, wall_s=1.0)    # 10 tps -> 0.3*10 + 0.7*50
+    r.record_result("qwen3-coder-next", 1000, 100000.0, wall_s=1.0)    # 10 tps -> 0.3*10 + 0.7*50
     assert r.get_tps("qwen3-coder-next") == pytest.approx(38.0)
-    r.record_result("qwen3:32b", 80, None, wall_s=4.0)               # no header: wall time, 20 tps
+    r.record_result("qwen3:32b", 800, None, wall_s=40.0)               # no header: wall time, 20 tps
     assert r.get_tps("qwen3:32b") == pytest.approx(20.0)
     r.record_result("qwen3:32b", None, 1000.0, wall_s=1.0)           # no usage: ignored
     assert r.get_tps("qwen3:32b") == pytest.approx(20.0)
@@ -174,6 +174,45 @@ def test_unlisted_model_is_admitted_with_default_config_and_speed_is_learned():
 def test_learned_slow_speed_still_triggers_busy():
     cfg = Config.model_validate({})
     r = Router(cfg, GatewayBackend(cfg.gateway, make_transport(FakeGateway())))
-    r.record_result("slow", 100, 100000.0, 100.0)                   # 1 tps -> 3000 s
+    r.record_result("slow", 1000, 1000000.0, 1000.0)                   # 1 tps -> 3000 s
     with pytest.raises(NoCapacityError):
         asyncio.run(r.acquire("docs", ["slow"]).__aenter__())
+
+
+# ---- short replies teach nothing, and a learned speed cannot lock a group out for good ----
+def test_a_short_reply_is_not_a_speed_measurement():
+    cfg = Config.model_validate({})
+    r = Router(cfg, GatewayBackend(cfg.gateway, make_transport(FakeGateway())))
+    r.record_result("m", 2, 4000.0, 4.0, "critic")
+    r.record_result("m", 120, 8000.0, 8.0, "docs")
+    assert r.get_tps("m") is None
+
+
+def test_a_group_excluded_by_its_learned_speed_gets_another_try():
+    t = [1000.0]
+    cfg = Config.model_validate({})
+    r = Router(cfg, GatewayBackend(cfg.gateway, make_transport(FakeGateway())), clock=lambda: t[0])
+    r.record_result("qwen3-coder-next", 1000, 1000000.0, 1000.0)    # 1 tps, measured
+    r.record_result("qwen3-coder:30b", 1000, 1000000.0, 1000.0)
+
+    async def admitted():
+        try:
+            async with r.acquire("docs", MODELS):
+                return True
+        except NoCapacityError:
+            return False
+
+    assert asyncio.run(admitted()) is False
+    t[0] += 299
+    assert asyncio.run(admitted()) is False and asyncio.run(r.status())["local_available"] is False
+    t[0] += 2
+    assert asyncio.run(r.status())["local_available"] is True and asyncio.run(admitted()) is True
+
+
+def test_critic_wait_follows_its_real_reply_length_and_never_grows_past_the_configured_one():
+    cfg, r, _ = build()
+    assert r.est_wait("qwen3:32b", "critic") == pytest.approx(100.0)     # 800 / 8
+    r.record_result("qwen3:32b", 40, 5000.0, 5.0, "critic")
+    assert r.est_wait("qwen3:32b", "critic") == pytest.approx(5.0)
+    r.record_result("qwen3:32b", 100000, 12500000.0, 1.0, "critic")
+    assert r.est_wait("qwen3:32b", "critic") == pytest.approx(100.0)

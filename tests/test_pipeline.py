@@ -405,3 +405,46 @@ def test_normal_and_disabled_critic_are_not_alarming(repo, tmp_path):
     cfg, p2 = build(tmp_path, node2, pipeline={"critic_enabled": False})
     res2 = go(p2, repo, job_id="nocritic")
     assert res2["critic"] == "off" and "critic_skipped" not in res2
+
+
+# ---- realistic durations with the shipped router defaults ----
+def test_short_replies_with_default_limits_never_lock_out_the_draft_groups_or_the_critic(repo, tmp_path):
+    """120 tokens in 8 s (mostly prompt reading) and a critic that says "[]" after 4 s: the normal case."""
+    node = FakeGateway()
+
+    def draft(_payload):
+        node.completion_tokens, node.duration_ms = 120, 8000
+        return GOOD.replace("a new sentence", f"edit {len(node.chat_calls)}")
+
+    def critic(_payload):
+        node.completion_tokens, node.duration_ms = 2, 4000
+        return "[]"
+
+    node.responses = [draft, critic] * 4
+    cfg, p = build(tmp_path, node, router={"max_wait_s": 120})
+    for i in range(4):
+        res = go(p, repo, job_id=f"j{i}")
+        assert res["status"] == "done" and res["critic"] == "ran", res
+        git(repo, "commit", "-qam", "x")
+    assert asyncio.run(p.router.status())["local_available"] is True
+
+
+# ---- files that contain the answer format itself ----
+@pytest.mark.parametrize("line", ["<<<END>>>", "  <<<FILE x>>>", "end each one with <<<END>>>"])
+def test_a_target_with_block_markers_is_refused_before_any_call(repo, tmp_path, line):
+    (repo / "docs" / "a.md").write_text(ORIG + f"\n{line}\n\nThe rest must not be lost.\n")
+    git(repo, "commit", "-qam", "format")
+    node = FakeGateway()
+    cfg, p = build(tmp_path, node)
+    res = go(p, repo)
+    assert res["status"] == "failed" and res["retryable"] is False and "markers" in res["reason"]
+    assert node.chat_calls == []
+
+
+def test_a_draft_that_puts_an_end_marker_into_a_body_is_sent_back(repo, tmp_path):
+    cut = GOOD.replace("More text", "<<<END>>>\n\nMore text")
+    node = FakeGateway()
+    node.responses = [cut, GOOD, "[]"]
+    cfg, p = build(tmp_path, node)
+    res = go(p, repo, context_paths=[])
+    assert res["status"] == "done" and res["rounds"] == 2 and "new sentence" in (repo / "docs" / "a.md").read_text()
