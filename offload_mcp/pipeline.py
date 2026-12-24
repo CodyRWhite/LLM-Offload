@@ -369,7 +369,7 @@ class Pipeline:
                 patch_path = await asyncio.to_thread(gitops.write_patch, root, job_id, text)
             else:
                 await asyncio.to_thread(gitops.apply_write, root, {p: n for p, (_o, n) in changes.items()}, allowed, formats)
-            diffstat = await asyncio.to_thread(gitops.diffstat, root, changes, mode)
+            diffstat = gitops.diffstat(changes)
         else:
             diffstat = "no changes"
         summary = (summary or f"Updated {len(changes)} file(s)").strip()[:pc.max_summary_chars]

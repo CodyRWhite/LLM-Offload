@@ -246,21 +246,10 @@ def _stat_line(path: str, add: int, dele: int) -> str:
     return f" {path} | {add + dele} {'+' * min(add, 30)}{'-' * min(dele, 30)}"
 
 
-def diffstat(root: Path, changes: dict[str, tuple[str | None, str]], mode: str) -> str:
-    """Compact diffstat. write mode: `git diff --stat` for tracked files; new files and
-    patch mode are computed from the diff."""
+def diffstat(changes: dict[str, tuple[str | None, str]]) -> str:
+    """Compact diffstat in the style of `git diff --stat`, computed from the changes themselves."""
     counts = {p: count_changes(build_hunks(o, n)) for p, (o, n) in changes.items()}
-    lines: dict[str, str] = {}
-    if mode == "write":
-        tracked = [p for p, (o, _n) in changes.items() if o is not None]
-        if tracked:
-            r = _git(root, "diff", "--stat=72", "--", *tracked, check=False)
-            if r.returncode == 0:
-                body = [ln for ln in r.stdout.splitlines() if "|" in ln]
-                for p, ln in zip(tracked, body):
-                    lines[p] = ln.rstrip()
-    out = [lines.get(p) or _stat_line(p, *counts[p]) + ("  (new)" if changes[p][0] is None else "")
-           for p in changes]
+    out = [_stat_line(p, *counts[p]) + ("  (new)" if changes[p][0] is None else "") for p in changes]
     add = sum(a for a, _ in counts.values())
     dele = sum(d for _, d in counts.values())
     n = len(changes)
