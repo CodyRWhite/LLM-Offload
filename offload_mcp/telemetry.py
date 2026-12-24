@@ -76,7 +76,7 @@ def build_record(*, job_id: str, task: str, route: str, fallback_model: str | No
                  calls: list[CallStat], rounds: int, successful_draft: CallStat | None,
                  cf: CounterfactualCfg, prices: dict[str, dict[str, float | None]],
                  flags: int, files: int, args_chars: int, result_chars: int,
-                 critic: str | None = None, ts: datetime | None = None) -> dict[str, Any]:
+                 critic: str | None = None, budget: str | None = None, ts: datetime | None = None) -> dict[str, Any]:
     """Dollar fields are a convenience estimate. The authoritative cost calculation is the
     orchestrator's nightly job, from these records plus LiteLLM spend logs joined on job_id."""
     by_stage: dict[str, dict[str, int | None]] = {"draft": {"in": 0, "out": 0}, "critic": {"in": 0, "out": 0}}
@@ -138,7 +138,7 @@ def build_record(*, job_id: str, task: str, route: str, fallback_model: str | No
         "cloud_overhead": {"in_est": oh_in, "out_est": oh_out, "est_cost_usd": _round_cost(oh_cost)},
         "est_savings_usd": _round_cost(savings_usd),
         "est_savings_tokens": savings_tokens,
-        "flags": flags, "files": files, "critic": critic,
+        "flags": flags, "files": files, "critic": critic, "budget": budget,
     }
 
 

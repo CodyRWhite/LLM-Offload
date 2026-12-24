@@ -126,6 +126,17 @@ class PipelineCfg(BaseModel):
         return ([*DEFAULT_DENY_PATHS] if self.deny_defaults else []) + list(self.deny_paths)
 
 
+class LeaseCfg(BaseModel):
+    """Optional shared capacity limit across sessions (see docs/LEASE-API.md). Off unless url is set."""
+
+    url: str | None = None
+    token_env: str | None = None       # NAME of the env var holding a bearer token (never the token)
+    timeout_s: float = 3.0
+    ttl_s: int = 600                   # lease lifetime requested; must outlast the longest job
+    fallback_slots: int = 1            # local concurrent jobs per process when the service is unreachable
+    unreachable_backoff_s: float = 30.0   # after a failed call, skip the service this long
+
+
 class SinkCfg(BaseModel):
     type: str                          # "jsonl" | "http"
     path: str | None = None            # jsonl
@@ -158,6 +169,7 @@ class Config(BaseModel):
     gateway: GatewayCfg = Field(default_factory=GatewayCfg)
     models: ModelsCfg = Field(default_factory=ModelsCfg)
     router: RouterCfg = Field(default_factory=RouterCfg)
+    lease: LeaseCfg = Field(default_factory=LeaseCfg)
     groups: dict[str, GroupCfg] = Field(default_factory=dict)   # per model group: size, limits, speed seed
     pipeline: PipelineCfg = Field(default_factory=PipelineCfg)
     telemetry: TelemetryCfg = Field(default_factory=TelemetryCfg)

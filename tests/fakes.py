@@ -65,3 +65,45 @@ class FakeGateway:
 
 def make_transport(gw: FakeGateway) -> Any:
     return httpx.MockTransport(gw.handle)
+
+
+class FakeLeaseService:
+    """Fake of the lease service in docs/LEASE-API.md."""
+
+    def __init__(self, capacity: int = 1) -> None:
+        self.capacity = capacity
+        self.leases: dict[str, dict] = {}
+        self.granted: list[dict] = []          # request bodies of granted leases
+        self.requests: list[Any] = []
+        self.released: list[str] = []
+        self.mode = "ok"                       # ok | down | error | garbage | auth
+        self.pin: str | None = None
+        self._n = itertools.count(1)
+
+    def handle(self, request: Any) -> Any:
+        self.requests.append(request)
+        if self.mode == "down":
+            raise httpx.ConnectError("down", request=request)
+        if self.mode == "error":
+            return httpx.Response(503, text="maintenance")
+        if self.mode == "auth":
+            return httpx.Response(401, json={"error": "bad token"})
+        path, method = request.url.path, request.method
+        if method == "POST" and path == "/offload/leases":
+            if self.mode == "garbage":
+                return httpx.Response(200, text="<html>")
+            body = json.loads(request.content)
+            if len(self.leases) >= self.capacity:
+                return httpx.Response(429, json={"status": "busy", "reason": "pool is full", "retry_after_s": 20})
+            lid = f"lease-{next(self._n)}"
+            self.leases[lid] = body
+            self.granted.append(body)
+            out: dict[str, Any] = {"lease_id": lid, "ttl_s": body.get("ttl_s", 600)}
+            if self.pin:
+                out["group"] = self.pin
+            return httpx.Response(201, json=out)
+        if method == "DELETE" and path.startswith("/offload/leases/"):
+            lid = path.rsplit("/", 1)[1]
+            self.released.append(lid)
+            return httpx.Response(204 if self.leases.pop(lid, None) else 404)
+        return httpx.Response(404)

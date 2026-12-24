@@ -58,7 +58,7 @@ def test_schema_keys_exact():
     r = rec({})
     assert list(r) == ["schema", "job_id", "ts", "task", "route", "fallback_model", "node", "nodes", "model",
                        "litellm_call_ids", "local", "call_log", "local_cache", "counterfactual",
-                       "cloud_overhead", "est_savings_usd", "est_savings_tokens", "flags", "files", "critic"]
+                       "cloud_overhead", "est_savings_usd", "est_savings_tokens", "flags", "files", "critic", "budget"]
     assert r["schema"] == 2
 
 

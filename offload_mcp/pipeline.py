@@ -16,6 +16,7 @@ from .backend import (BackendError, BusyError, CallMeta, ChatResult, GatewayBack
                       JobFailedError)
 from .config import Config
 from .flags import compute_flags, file_patch
+from .lease import LeaseBusy, LeaseClient
 from .parse import parse_draft, parse_issues
 from .prompts import build_critic_messages, build_draft_messages, issues_to_errors
 from .router import NoCapacityError, Router
@@ -45,6 +46,7 @@ class _Job:
     files: int = 0
     critic: str = "none"          # ran | skipped | off | none (no changes to review)
     critic_note: str = ""
+    budget: str | None = None     # leased | unbudgeted | None (no lease service configured)
 
     @property
     def node(self) -> str | None:
@@ -71,8 +73,10 @@ def default_job_id(task: str) -> str:
 
 
 class Pipeline:
-    def __init__(self, cfg: Config, backend: GatewayBackend, router: Router, telemetry: Telemetry) -> None:
+    def __init__(self, cfg: Config, backend: GatewayBackend, router: Router, telemetry: Telemetry,
+                 leases: LeaseClient | None = None) -> None:
         self.cfg, self.backend, self.router, self.telemetry = cfg, backend, router, telemetry
+        self.leases = leases or LeaseClient(cfg.lease)
 
     # ------------------------------------------------------------------ public
     async def run(self, *, task: str, brief: str, paths: list[str], repo: str,
@@ -98,13 +102,15 @@ class Pipeline:
         except Exception as e:   # never let one job take the server down
             log.exception("job %s crashed", job_id)
             result = self._stopped(job, job_id, _Stop("failed", f"internal error: {type(e).__name__}: {e}", False))
+        if job.budget == "unbudgeted":
+            result["unbudgeted"] = True    # lease service was unreachable: only the local fallback limit applied
         route = result["route"]
         record = build_record(
             job_id=job_id, task=task, route=route, fallback_model=job.fallback_model, model=result.get("model"),
             calls=job.calls, rounds=job.rounds, successful_draft=job.successful_draft,
             cf=self.cfg.telemetry.counterfactual, prices=self.telemetry.prices, flags=job.flags,
             files=job.files, args_chars=args_chars, result_chars=len(json.dumps(result)),
-            critic=result.get("critic"))
+            critic=result.get("critic"), budget=job.budget)
         await self.telemetry.emit(record)
         return result
 
@@ -247,55 +253,67 @@ class Pipeline:
                          default=0)
         target_tokens = sum(len(o) for o in originals.values() if o) / self.cfg.router.chars_per_token
 
-        errors: list[str] | None = None
-        for rnd in range(1, pc.max_rounds + 1):
-            job.rounds = rnd
-            msgs = build_draft_messages(task=task, brief=brief, allowed_paths=allowed, context=context,
-                                        targets=originals, errors=errors)
-            model, res = await self._llm(job, "draft", task, draft_models, msgs, max_wait_s,
-                                         out_tokens=target_tokens * 1.15, file_bytes=file_bytes)
-            stat = self._stat("draft", model, res, rnd)
-            job.calls.append(stat)
-            draft = parse_draft(res.text)
-            errs = list(draft.errors)
-            files: dict[str, str] = {}
-            warnings = []
-            if draft.files:
-                vr = await asyncio.to_thread(validate, files=draft.files, originals=originals,
-                                             allowed=allowed, task=task, cfg=pc, repo_root=root)
-                errs += vr.errors
-                files, warnings = vr.files, vr.warnings
-                files = {p: gitops.conform_final_newline(t, formats[p]) if p in formats else t
-                         for p, t in files.items()}
-            if errs:
-                errors = errs
-                log.info("job %s round %d rejected: %s", job_id, rnd, errs[:3])
-                continue
-            changes = {p: (originals[p], t) for p, t in files.items() if originals[p] != t}
-            issues: list[dict] = []
-            extra: list[tuple[str, str]] = []
-            if changes and not pc.critic_enabled:
-                job.critic = "off"
-            if changes and pc.critic_enabled:
-                issues_or_note = await self._critic(job, task, brief, context, changes, max_wait_s)
-                if isinstance(issues_or_note, str):
-                    job.critic, job.critic_note = "skipped", issues_or_note
-                    extra.append((next(iter(changes)), issues_or_note))
-                else:
-                    job.critic = "ran"
-                    issues = issues_or_note
-                    high = [i for i in issues if i["severity"] == "high"]
-                    if high:
-                        if rnd == pc.max_rounds:
-                            raise _Stop("failed", "critic reported high-severity issues in the final round: "
-                                        + "; ".join(i["issue"] for i in high)[:300], False)
-                        errors = issues_to_errors(high)
+        est_tokens = int(sum(len(t) for t in [brief, *context.values(), *(o for o in originals.values() if o)])
+                         / self.cfg.router.chars_per_token + target_tokens * 1.15
+                         + self.cfg.router.context_reserve_tokens)
+        try:
+            async with self.leases.hold(job_id=job_id, task=task, groups=draft_models, est_tokens=est_tokens,
+                                        **self.telemetry.labels()) as lease:
+                job.budget = None if lease.mode == "off" else lease.mode
+                if lease.group in draft_models:     # the service pinned a group: try it first
+                    draft_models = [lease.group, *(m for m in draft_models if m != lease.group)]
+                errors: list[str] | None = None
+                for rnd in range(1, pc.max_rounds + 1):
+                    job.rounds = rnd
+                    msgs = build_draft_messages(task=task, brief=brief, allowed_paths=allowed, context=context,
+                                                targets=originals, errors=errors)
+                    model, res = await self._llm(job, "draft", task, draft_models, msgs, max_wait_s,
+                                                 out_tokens=target_tokens * 1.15, file_bytes=file_bytes)
+                    stat = self._stat("draft", model, res, rnd)
+                    job.calls.append(stat)
+                    draft = parse_draft(res.text)
+                    errs = list(draft.errors)
+                    files: dict[str, str] = {}
+                    warnings = []
+                    if draft.files:
+                        vr = await asyncio.to_thread(validate, files=draft.files, originals=originals,
+                                                     allowed=allowed, task=task, cfg=pc, repo_root=root)
+                        errs += vr.errors
+                        files, warnings = vr.files, vr.warnings
+                        files = {p: gitops.conform_final_newline(t, formats[p]) if p in formats else t
+                                 for p, t in files.items()}
+                    if errs:
+                        errors = errs
+                        log.info("job %s round %d rejected: %s", job_id, rnd, errs[:3])
                         continue
-            job.successful_draft = stat
-            job.model = model
-            return await self._finish(job, root, job_id, mode, allowed, draft.summary, changes,
-                                      warnings, issues, extra, formats)
-        raise _Stop("failed", f"no valid draft after {pc.max_rounds} rounds: " + "; ".join((errors or [])[:3]), False)
+                    changes = {p: (originals[p], t) for p, t in files.items() if originals[p] != t}
+                    issues: list[dict] = []
+                    extra: list[tuple[str, str]] = []
+                    if changes and not pc.critic_enabled:
+                        job.critic = "off"
+                    if changes and pc.critic_enabled:
+                        issues_or_note = await self._critic(job, task, brief, context, changes, max_wait_s)
+                        if isinstance(issues_or_note, str):
+                            job.critic, job.critic_note = "skipped", issues_or_note
+                            extra.append((next(iter(changes)), issues_or_note))
+                        else:
+                            job.critic = "ran"
+                            issues = issues_or_note
+                            high = [i for i in issues if i["severity"] == "high"]
+                            if high:
+                                if rnd == pc.max_rounds:
+                                    raise _Stop("failed", "critic reported high-severity issues in the final round: "
+                                                + "; ".join(i["issue"] for i in high)[:300], False)
+                                errors = issues_to_errors(high)
+                                continue
+                    job.successful_draft = stat
+                    job.model = model
+                    return await self._finish(job, root, job_id, mode, allowed, draft.summary, changes,
+                                              warnings, issues, extra, formats)
+                raise _Stop("failed", f"no valid draft after {pc.max_rounds} rounds: " + "; ".join((errors or [])[:3]), False)
+
+        except LeaseBusy as lb:
+            raise _Stop("busy", lb.reason, best_est_wait_s=lb.retry_after_s) from None
 
     async def _critic(self, job: _Job, task: str, brief: str, context: dict[str, str],
                       changes: dict[str, tuple[str | None, str]], max_wait_s: float | None) -> list[dict] | str:
