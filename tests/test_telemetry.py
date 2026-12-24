@@ -3,9 +3,11 @@ import json
 
 import pytest
 
+from fakes import FakeGateway
 from offload_mcp.backend import httpx
 from offload_mcp.config import Config, CounterfactualCfg
 from offload_mcp.telemetry import CallStat, Telemetry, build_record
+from test_pipeline import GOOD, api_key, build, go, records, repo  # noqa: F401
 
 CF = CounterfactualCfg(orchestrator_model="sonnet", tokenizer_factor=1.1,
                        agent_turns=5, cached_prefix_tokens=1000, cache_write_tokens=2000)
@@ -113,3 +115,19 @@ def test_sinks_jsonl_and_http_failure_is_swallowed(tmp_path):
     assert [json.loads(x)["job_id"] for x in lines] == ["a", "b"]
     assert len(seen) == 2
     assert t.find("b")["n"] == 2 and t.find("zzz") is None
+
+
+def test_a_job_whose_result_could_not_be_written_records_no_savings(repo, tmp_path, monkeypatch):  # noqa: F811
+    from offload_mcp import gitops
+
+    def full(*_a, **_k):
+        raise gitops.GitOpsError("disk full")
+
+    monkeypatch.setattr(gitops, "apply_write", full)
+    gw = FakeGateway()
+    gw.responses = [GOOD, "[]"]
+    cfg, p = build(tmp_path, gw)
+    assert go(p, repo)["status"] == "failed"
+    (rec,) = records(tmp_path)
+    assert rec["route"] == "failed" and rec["local"]["calls"] == 2
+    assert rec["counterfactual"]["in"] == 0 and rec["counterfactual"]["cache_read"] == 0 and rec["est_savings_tokens"] < 0

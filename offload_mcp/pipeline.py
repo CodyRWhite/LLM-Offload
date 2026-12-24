@@ -364,10 +364,11 @@ class Pipeline:
                                                 + "; ".join(i["issue"] for i in high)[:300], False)
                                 errors = issues_to_errors(high)
                                 continue
-                    job.successful_draft = stat
                     job.model = model
-                    return await self._finish(job, root, job_id, mode, allowed, draft.summary, changes,
-                                              warnings, issues, extra, formats, before)
+                    result = await self._finish(job, root, job_id, mode, allowed, draft.summary, changes,
+                                                warnings, issues, extra, formats, before)
+                    job.successful_draft = stat     # only now: a result that was not written saved nothing
+                    return result
                 raise _Stop("failed", f"no valid draft after {pc.max_rounds} rounds: " + "; ".join((errors or [])[:3]), False)
 
         except LeaseBusy as lb:
