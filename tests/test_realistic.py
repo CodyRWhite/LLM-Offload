@@ -163,7 +163,7 @@ def test_plain_400_is_still_not_retried_on_another_group(repo, tmp_path):
 
 
 # ---------------------------------------------------------------- missing usage
-@pytest.mark.parametrize("usage", [False, None, {}, {"prompt_tokens": 12}, {"total_tokens": 9}])
+@pytest.mark.parametrize("usage", [False, None, {}, {"prompt_tokens": 1200}, {"total_tokens": 9}])
 def test_missing_or_partial_usage_does_not_break_a_job(repo, tmp_path, usage):
     gw = FakeGateway()
     gw.responses = [litellm_body(GOOD, usage=usage), litellm_body("[]", usage=usage)]

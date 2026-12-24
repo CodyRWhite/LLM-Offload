@@ -19,6 +19,7 @@ class FakeGateway:
         self.requests: list[Any] = []           # raw requests (chat only)
         self.chat_calls: list[dict] = []        # parsed JSON payloads (chat only)
         self.prompt_tokens: int | None = 500
+        self.scale_prompt_tokens = True         # False: report exactly prompt_tokens (to fake a cut prompt)
         self.completion_tokens: int | None = 100
         self.nodes = ["http://node-a:11434"]      # x-litellm-model-api-base, cycled per call
         self.send_headers = True
@@ -54,8 +55,11 @@ class FakeGateway:
                          "message": {"role": "assistant", "content": r}}],
         }
         if not isinstance(r, dict) and self.prompt_tokens is not None and self.completion_tokens is not None:
-            body["usage"] = {"prompt_tokens": self.prompt_tokens, "completion_tokens": self.completion_tokens,
-                             "total_tokens": self.prompt_tokens + self.completion_tokens}
+            pt = self.prompt_tokens
+            if self.scale_prompt_tokens:   # a real server counts the whole prompt: never fewer than ~4.5 chars/token
+                pt = max(pt, int(sum(len(m["content"]) for m in payload["messages"]) / 4.5))
+            body["usage"] = {"prompt_tokens": pt, "completion_tokens": self.completion_tokens,
+                             "total_tokens": pt + self.completion_tokens}
         headers: dict[str, str] = {}
         if self.send_headers:
             n = next(self._ids)
