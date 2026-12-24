@@ -213,16 +213,40 @@ def read_text(root: Path, rel: str, max_bytes: int) -> str | None:
     return None if data is None else decode_text(data, rel)[0]
 
 
+def _nested_repo(root: Path, rel: str) -> tuple[Path, str]:
+    """The work tree that owns `rel` (a submodule or a nested clone has its own) and the name inside it."""
+    parts = rel.split("/")
+    for i in range(len(parts) - 1, 0, -1):          # the nearest enclosing work tree wins
+        if (root.joinpath(*parts[:i]) / ".git").exists():
+            return root.joinpath(*parts[:i]), "/".join(parts[i:])
+    return root, rel
+
+
+def _escape_glob(name: str) -> str:
+    return re.sub(r"([\\*?\[])", r"\\\1", name)
+
+
 def ignored(root: Path, rels: list[str]) -> list[str]:
-    """Those of `rels` that git ignores (a tracked file never counts as ignored)."""
-    if not rels:
-        return []
-    # check-ignore knows no --literal-pathspecs; it reads names as they are apart from a leading ':'
-    r = _git(root, "check-ignore", "-z", "--stdin", check=False, literal=False,
-             stdin="".join(f"./{x}\0" for x in rels))
-    if r.returncode not in (0, 1):
-        raise GitOpsError(f"git check-ignore failed: {r.stderr.strip()[:200]}")
-    return [x[2:] for x in r.stdout.split("\0") if x]
+    """Those of `rels` that git ignores (a tracked file never counts as ignored).
+
+    check-ignore knows no --literal-pathspecs and reads each name as a pattern, skipping it when the
+    pattern matches a tracked file ('a[1].md' next to a tracked 'a1.md'). So glob characters are
+    escaped, and a leading './' keeps ':' from being read as magic. A path inside a submodule is asked
+    of the submodule's own work tree: the superproject refuses it."""
+    groups: dict[Path, list[str]] = {}
+    for rel in rels:
+        top, inner = _nested_repo(root, rel)
+        groups.setdefault(top, []).append(inner)
+    hits: list[str] = []
+    for top, names in groups.items():
+        spelled = {f"./{_escape_glob(x)}": x for x in names}
+        r = _git(top, "check-ignore", "-z", "--stdin", check=False, literal=False,
+                 stdin="".join(k + "\0" for k in spelled))
+        if r.returncode not in (0, 1):
+            raise GitOpsError(f"git check-ignore failed: {r.stderr.strip()[:200]}")
+        prefix = top.relative_to(root).as_posix()
+        hits += [spelled[x] if prefix == "." else f"{prefix}/{spelled[x]}" for x in r.stdout.split("\0") if x in spelled]
+    return hits
 
 
 def check_context_not_ignored(root: Path, context: list[str]) -> None:

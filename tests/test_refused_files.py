@@ -92,6 +92,40 @@ def test_ignored_context_is_refused_unless_configured(repo, tmp_path):
     assert go(p, repo, context_paths=["local-notes.md"])["status"] == "done"
 
 
+@pytest.mark.parametrize("ignored,tracked", [("a[1].md", "a1.md"), ("x*.md", "xy.md"), ("q?.md", "q1.md")])
+@pytest.mark.parametrize("field", ["paths", "context_paths"])
+def test_an_ignored_file_with_a_pattern_character_in_its_name_is_still_ignored(repo, tmp_path, ignored, tracked, field):
+    """check-ignore read the name as a pattern and skipped it when it matched a tracked file."""
+    (repo / ".gitignore").write_text("*.md\n!a.md\n!" + tracked + "\n")
+    (repo / tracked).write_text("tracked\n")
+    commit(repo)
+    (repo / ignored).write_text("PRIVATE " + ORIG)
+    gw = FakeGateway()
+    cfg, p = build(tmp_path, gw)
+    refused(p, gw, repo, "git-ignored" if field == "paths" else "allow_ignored_context", **{field: [ignored]})
+    assert (repo / ignored).read_text() == "PRIVATE " + ORIG
+
+
+def test_a_context_file_inside_a_submodule_is_read_like_any_other(repo, tmp_path):
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    git(sub, "init", "-q", "-b", "main")
+    git(sub, "config", "user.email", "t@t")
+    git(sub, "config", "user.name", "t")
+    (sub / "API.md").write_text("facts\n")
+    (sub / ".gitignore").write_text("local-secret.md\n")
+    (sub / "local-secret.md").write_text("private\n")
+    git(sub, "add", "-A")
+    git(sub, "commit", "-qm", "i")
+    git(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub), "vendor")
+    commit(repo)
+    gw = FakeGateway()
+    cfg, p = build(tmp_path, gw)
+    refused(p, gw, repo, "allow_ignored_context", context_paths=["vendor/local-secret.md"])
+    gw.responses = [GOOD, "[]"]
+    assert go(p, repo, context_paths=["vendor/API.md"])["status"] == "done"
+
+
 def test_a_tracked_file_that_matches_an_ignore_rule_is_an_ordinary_file(repo, tmp_path):
     (repo / ".gitignore").write_text("a.md\n")
     commit(repo)

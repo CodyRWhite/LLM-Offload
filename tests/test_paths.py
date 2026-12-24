@@ -50,16 +50,34 @@ def test_accepted_spellings_name_exactly_one_file(repo, tmp_path, case):
     assert "MARK" in gw.chat_calls[0]["messages"][1]["content"] and f.read_text().endswith("One more.\n")
 
 
-@pytest.mark.parametrize("name", [":(top)n.md", ":!n.md", "docs/a[1].md"])
-def test_changes_in_a_file_whose_name_looks_like_a_pattern_are_noticed(repo, tmp_path, name):
-    f = repo / name
-    f.write_text(ORIG)
+def _commit_all(repo):
     git(repo, "add", "-A")
     git(repo, "commit", "-qm", "x")
-    f.write_text(ORIG + "uncommitted work\n")
+
+
+def _run(repo, tmp_path, name):
     gw = FakeGateway()
+    gw.responses = [f"<<<FILE {name}>>>\n{ORIG}One more.\n<<<END>>>\nSUMMARY: s\n", "[]"]
     cfg, p = build(tmp_path, gw)
-    res = go(p, repo, paths=[name])
+    return go(p, repo, paths=[name]), gw
+
+
+@pytest.mark.parametrize("clean,dirty", [("docs/a[1].md", "docs/a1.md"), (":!n.md", "n.md"), ("docs/*.md", "docs/a.md")])
+def test_uncommitted_work_in_another_file_is_not_blamed_on_a_name_that_looks_like_a_pattern(repo, tmp_path, clean, dirty):
+    (repo / clean).write_text(ORIG)
+    (repo / dirty).write_text(ORIG)
+    _commit_all(repo)
+    (repo / dirty).write_text(ORIG + "uncommitted work\n")
+    res, gw = _run(repo, tmp_path, clean)
+    assert res["status"] == "done", res.get("reason")
+
+
+@pytest.mark.parametrize("name", [":(top)n.md", ":!n.md", "docs/a[1].md"])
+def test_uncommitted_work_in_a_file_whose_name_looks_like_a_pattern_is_refused(repo, tmp_path, name):
+    (repo / name).write_text(ORIG)
+    _commit_all(repo)
+    (repo / name).write_text(ORIG + "uncommitted work\n")
+    res, gw = _run(repo, tmp_path, name)
     assert res["status"] == "failed" and "uncommitted" in res["reason"] and gw.chat_calls == []
 
 
