@@ -40,3 +40,11 @@ Everything below happens on the gateway VM unless noted. Replace `litellm:4000` 
    `prompt_tokens` and `completion_tokens`. If `usage` is absent, offload-mcp records null tokens.
 7. **Firewall.** Ollama ports reachable from the gateway VM only; the gateway reachable from Open WebUI and
    the orchestrator machines.
+8. **Optional: a key-checking proxy in front of every model server.** On top of the firewall, put a small
+   reverse proxy that requires a key in front of each Ollama port, and give LiteLLM the key per server
+   (`api_key: os.environ/<VAR>` in that deployment's `litellm_params`; `api_base` then names the proxy). This
+   is a deliberate choice of the owner, not a requirement. With `ollama_chat/` the key went out as
+   `Authorization: Bearer <key>` (seen on a live gateway; check on your version).
+9. **Stable server addresses.** Give each model server a fixed address (a DHCP reservation or a static address)
+   and use that in `api_base`. If an address changes, the server looks offline to the gateway: calls fail with
+   a connection error or a 5xx until `api_base` is corrected.
