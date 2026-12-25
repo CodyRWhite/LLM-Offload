@@ -191,3 +191,18 @@ def test_a_full_group_plus_a_too_big_group_is_busy_without_a_cooldown(repo, tmp_
     res = go(p, repo)
     assert res["status"] == "busy" and "a: at its concurrency limit" in res["reason"] and "b: the prompt does not fit" in res["reason"]
     assert not p.router.in_cooldown() and unchanged(repo)
+
+
+# ---------------------------------------------------------------- shift not disabled: the window moves while writing
+def test_a_reply_written_while_the_context_shifted_is_discarded_for_stop_and_for_length(repo, tmp_path):
+    """Without shift:false Ollama may drop the oldest tokens while the answer fills the window. The usage then
+    reaches the context window; the reply must not be written, whichever finish_reason it ends with."""
+    for finish in ("stop", "length"):
+        gw = FakeGateway()
+        gw.scale_prompt_tokens = False
+        gw.default_response = real(GOOD, finish=finish, pt=1500, ct=4500)      # 1500 + 4500 = the 6000 window
+        cfg, p = pool(tmp_path, gw)
+        res = go(p, repo)
+        assert res["status"] == "failed" and unchanged(repo), finish
+        assert ("reached the context" in res["reason"]) if finish == "stop" else ("ran out of room" in res["reason"])
+        assert len(gw.chat_calls) == 2 and not p.router.in_cooldown()          # next group tried, then stopped
