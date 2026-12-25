@@ -83,7 +83,8 @@ def test_one_end_line_inside_the_body_and_no_closing_end_is_an_error():
 
 def test_prose_around_the_blocks_is_an_error_but_a_fence_and_the_summary_are_not():
     block = "<<<FILE a.md>>>\nx\n<<<END>>>\n"
-    assert parse_draft("Here you go:\n" + block + "SUMMARY: s\n").errors
+    assert parse_draft("Here you go:\n" + block + "SUMMARY: s\n").errors == []      # chatter BEFORE the first block is ignored
+    assert parse_draft("Here you go:\n" + block + "More:\n" + block.replace("a.md", "b.md")).errors
     assert parse_draft(block + "SUMMARY: s\nI hope this helps.\n").errors
     assert parse_draft("```\n" + block + "SUMMARY: s\n```\n").errors == []
     assert parse_draft("\n\n" + block + "\nSUMMARY: s\n\n").errors == []

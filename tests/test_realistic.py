@@ -81,17 +81,14 @@ def test_job_survives_a_think_prefixed_draft_and_critic(repo, tmp_path):
     assert rec["local"]["out"] == 1280 and rec["local"]["in"] == 4200     # usage block read as sent
 
 
-def test_truncated_output_tells_the_model_why_on_the_retry(repo, tmp_path):
+def test_truncated_output_is_discarded_and_the_next_group_is_tried(repo, tmp_path):
     gw = FakeGateway()
     cut = "<<<FILE docs/a.md>>>\n# Title\n\nSome intro text that is long eno"
-    seen = []
-    gw.responses = [litellm_body(cut, finish="length"),
-                    lambda payload: (seen.append(payload["messages"][-1]["content"]) or litellm_body(GOOD)),
-                    litellm_body("[]")]
+    gw.responses = [litellm_body(cut, finish="length"), litellm_body(GOOD), litellm_body("[]")]
     cfg, p = build(tmp_path, gw)
     res = go(p, repo)
-    assert res["status"] == "done" and res["rounds"] == 2
-    assert "cut off" in seen[0] and "max_tokens" in seen[0]
+    assert res["status"] == "done" and res["rounds"] == 1 and len(gw.chat_calls) == 3
+    assert gw.chat_calls[0]["model"] != gw.chat_calls[1]["model"]
 
 
 # ---------------------------------------------------------------- 429 / 503

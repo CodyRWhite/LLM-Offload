@@ -86,6 +86,7 @@ class ChatResult:
     wall_s: float = 0.0
     finish_reason: str | None = None   # "stop", "length" (cut off by the token limit), ...
     cached_tokens: int = 0             # prompt tokens the gateway reports apart from prompt_tokens (see tokens.cached_extra)
+    reasoning_chars: int = 0           # size of message.reasoning_content (never used as an answer; only to explain an empty reply)
 
 
 def default_end_user_id() -> str:
@@ -185,6 +186,8 @@ class GatewayBackend:
         if code in (400, 413) and _CONTEXT_RE.search(resp.text[:2000]):
             raise ContextTooLargeError(f"{model}: prompt does not fit the context window "
                                        f"(HTTP {code}: {resp.text[:BODY_LIMIT]})")
+        if code == 408:      # the server was too slow for this request: say so, and let the next group try (not a bad request)
+            raise BackendError(f"{model}: HTTP 408, the server was too slow (request timeout)")
         if 400 <= code < 500:
             raise JobFailedError(f"gateway rejected the request: HTTP {code} for model {model}: "
                                  f"{resp.text[:BODY_LIMIT]}")
@@ -194,6 +197,8 @@ class GatewayBackend:
             data = resp.json()
             text = data["choices"][0]["message"]["content"]
             finish = data["choices"][0].get("finish_reason")
+            msg = data["choices"][0]["message"]
+            reasoning = msg.get("reasoning_content") or msg.get("reasoning") if isinstance(msg, dict) else None
         except (ValueError, KeyError, IndexError, TypeError) as e:
             raise BackendError(f"{url}: malformed completion response ({type(e).__name__})") from e
 
@@ -214,4 +219,5 @@ class GatewayBackend:
             call_id=h.get(H_CALL_ID), wall_s=wall,
             finish_reason=finish if isinstance(finish, str) else None,
             cached_tokens=cached_extra(usage),
+            reasoning_chars=len(reasoning) if isinstance(reasoning, str) else 0,
         )

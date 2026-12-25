@@ -198,21 +198,27 @@ class Pipeline:
                 full: list[str] = []
                 too_big: list[str] = []
                 cut: list[str] = []
+                ran_out: list[str] = []
+                empty: list[str] = []
+                what: dict[str, str] = {}       # what happened to each group tried, in order: the reason names all of them
                 retry_after: float | None = None
                 for model in slot.models:
                     if not self.router.begin_call(model):    # filled up since we were admitted
                         full.append(model)
+                        what[model] = "at its concurrency limit"
                         continue
                     try:
                         res = await self.backend.chat(model, messages, meta, self.cfg.request_extra_body(model))
                     except BusyError as e:
                         log.warning("%s call: %s", stage, e)
                         busy.append(model)
+                        what[model] = "gateway busy (HTTP 429/503)"
                         retry_after = max(retry_after or 0.0, e.retry_after_s or 0.0) or None
                         continue
                     except ContextTooLargeError as e:
                         log.warning("%s call on %s: %s", stage, model, e)
                         too_big.append(model)
+                        what[model] = "the prompt does not fit its context window (HTTP 400/413)"
                         continue
                     except GatewayDownError as e:
                         self.router.cooldown()
@@ -221,7 +227,8 @@ class Pipeline:
                         raise _Stop("failed", e.reason, False) from None
                     except BackendError as e:
                         log.warning("%s call on %s failed, trying the next group: %s", stage, model, e)
-                        broken.append(f"{model}: {e}"[:150])
+                        broken.append(model)
+                        what[model] = str(e)[:150]
                         continue
                     finally:
                         self.router.end_call(model)
@@ -230,29 +237,54 @@ class Pipeline:
                         # Not a capacity signal: no cooldown, no speed sample. The reply is never used.
                         log.warning("%s reply from %s discarded: %s", stage, model, why_cut)
                         job.calls.append(self._stat(stage, model, res, job.rounds))   # it did cost compute
-                        cut.append(f"{model}: {why_cut}")
+                        cut.append(model)
+                        what[model] = why_cut
+                        continue
+                    if res.finish_reason == "length":
+                        # The model ran out of room (token limit or the context window), often while thinking: the
+                        # text is incomplete or empty. Not a cut prompt, not a capacity signal.
+                        why = (f"ran out of room (finish_reason length) after {res.completion_tokens} tokens, thinking "
+                               "included; reply discarded (see README: limiting thinking and max_tokens)")
+                        log.warning("%s reply from %s discarded: %s", stage, model, why)
+                        job.calls.append(self._stat(stage, model, res, job.rounds))
+                        ran_out.append(model)
+                        what[model] = why
+                        continue
+                    if not res.text.strip():
+                        why = ("empty answer: message.content is empty"
+                               + (f" and {res.reasoning_chars} characters sit only in reasoning_content, which is never used as an answer"
+                                  if res.reasoning_chars else ""))
+                        log.warning("%s reply from %s discarded: %s", stage, model, why)
+                        job.calls.append(self._stat(stage, model, res, job.rounds))
+                        empty.append(model)
+                        what[model] = why
                         continue
                     ct = res.completion_tokens
                     if ct is None:     # no usage block: estimate from the text, only to learn the speed
                         ct = max(1, int(len(res.text) / self.cfg.router.chars_per_token))
                     self.router.record_result(model, ct, res.duration_ms, res.wall_s, kind)
                     return model, res
+                named = "; ".join(f"{m}: {w}" for m, w in what.items())[:600]
                 if busy:
                     if not bound:
-                        self.router.cooldown(retry_after)
-                    why = "gateway busy (429/503) for " + ", ".join(busy)
-                    if broken:
-                        why += "; errors from " + "; ".join(broken)
-                    raise self._unavailable(job, why)
-                if cut and not (busy or broken or full):
+                        self.router.cooldown(retry_after)     # only a 429/503 is a capacity signal
+                    others = "; ".join(f"{m}: {w}" for m, w in what.items() if m not in busy)
+                    raise self._unavailable(job, "gateway busy (429/503) for " + ", ".join(busy)
+                                            + (f"; also {others}"[:500] if others else ""))
+                kinds = {k for k, v in (("cut", cut), ("too_big", too_big), ("full", full), ("broken", broken),
+                                        ("ran_out", ran_out), ("empty", empty)) if v}
+                if kinds == {"cut"}:
                     raise _Stop("failed", "the server cut the prompt (it did not refuse it); the reply was discarded: "
-                                + "; ".join(cut)[:300], False)
-                if too_big and not (busy or broken or full):
+                                + named[:300], False)
+                if kinds == {"too_big"}:
                     raise _Stop("failed", "the prompt does not fit the context window of any model group ("
                                 + ", ".join(too_big) + ")", False)
-                if full and not broken:      # our own concurrency limit, not a gateway signal: no cooldown
+                if kinds == {"full"}:      # our own concurrency limit, not a gateway signal: no cooldown
                     raise self._unavailable(job, "at the concurrency limit: " + ", ".join(full))
-                raise _Stop("failed", "gateway error from every model group: " + "; ".join(broken)[:300], True)
+                if kinds == {"broken"}:
+                    raise _Stop("failed", "gateway error from every model group: " + named[:300], True)
+                # A mix: say what happened to every group. Retryable only if a group failed on an error.
+                raise _Stop("failed", "no model group could take the job: " + named, bool(broken))
         except NoCapacityError as nc:
             raise self._unavailable(job, nc.reason, nc.best_est_wait_s) from None
 
@@ -265,7 +297,8 @@ class Pipeline:
         g = self.cfg.group(model)
         return cut_reason(prompt_tokens=res.prompt_tokens, completion_tokens=res.completion_tokens,
                           cached_tokens=res.cached_tokens, context_tokens=g.context_tokens if g else None,
-                          floor_tokens=min_prompt_tokens(messages, rc), out_tokens=out_tokens)
+                          floor_tokens=min_prompt_tokens(messages, rc), out_tokens=out_tokens,
+                          finish_reason=res.finish_reason)
 
     @staticmethod
     def _stat(stage: str, model: str, res: ChatResult, rnd: int) -> CallStat:
@@ -375,10 +408,6 @@ class Pipeline:
                     job.calls.append(stat)
                     draft = parse_draft(res.text)
                     errs = list(draft.errors)
-                    if res.finish_reason == "length":
-                        errs.append("your previous output was cut off (it hit max_tokens or the context limit). "
-                                    "Output only the files you change, keep every FILE block complete and end "
-                                    "each one with <<<END>>>")
                     files: dict[str, str] = {}
                     warnings = []
                     if draft.files:
@@ -388,6 +417,7 @@ class Pipeline:
                         files, warnings = vr.files, vr.warnings
                         files = {p: gitops.conform_final_newline(t, formats[p]) if p in formats else t
                                  for p, t in files.items()}
+                        files = {p: gitops.restore_trailing_newlines(t, originals.get(p)) for p, t in files.items()}
                     if errs:
                         errors = errs
                         log.info("job %s round %d rejected: %s", job_id, rnd, errs[:3])

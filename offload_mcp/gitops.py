@@ -184,6 +184,18 @@ def conform_final_newline(text: str, fmt: TextFormat) -> str:
     return text[:-1] if text.endswith("\n") else text
 
 
+def restore_trailing_newlines(text: str, original: str | None) -> str:
+    """Put back the blank lines a draft dropped at the end of a file (models tend to drop them).
+
+    Only when the draft ends with fewer newlines than the original did, and only that run is touched: the
+    original's trailing newlines are kept, nothing else changes. A draft with more newlines is left alone."""
+    if not original or not text.strip("\n"):
+        return text
+    want = len(original) - len(original.rstrip("\n"))
+    have = len(text) - len(text.rstrip("\n"))
+    return text.rstrip("\n") + "\n" * want if have < want else text
+
+
 def render_text(text: str, fmt: TextFormat) -> str:
     """LF text -> the str that is stored on disk (BOM as U+FEFF, original line ends)."""
     out = text if fmt.eol == "\n" else text.replace("\n", fmt.eol)
