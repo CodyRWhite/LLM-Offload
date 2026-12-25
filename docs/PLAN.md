@@ -171,4 +171,4 @@ Track the **redo rate** (jobs `done` locally that the orchestrator then had to r
 | Missing `usage` or headers from the gateway | tokens/node recorded as `null` with a warning; jobs still complete; cost job skips null rows |
 | Secrets read by the server itself | deny-list on `paths` and `context_paths` (default on, symlink and `..` safe); nothing refused is ever read |
 | Prompt injection via repo files | model output only touches `paths` inside `repo`; nothing executed except allow-listed `--help`, `py_compile`, `bash -n` |
-| Endpoint exposure | Ollama ports firewalled to the gateway host only; the gateway reachable from orchestrator machines and Open WebUI, authenticated by per-host virtual keys; no internet exposure |
+| Endpoint exposure | Ollama ports firewalled to the gateway host only (optionally also a key-checking proxy in front of each, an owner's choice); the gateway reachable from orchestrator machines and Open WebUI, authenticated by per-host virtual keys; no internet exposure |
