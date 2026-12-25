@@ -279,8 +279,10 @@ class Pipeline:
                 if kinds == {"too_big"}:
                     raise _Stop("failed", "the prompt does not fit the context window of any model group ("
                                 + ", ".join(too_big) + ")", False)
-                if kinds == {"full"}:      # our own concurrency limit, not a gateway signal: no cooldown
-                    raise self._unavailable(job, "at the concurrency limit: " + ", ".join(full))
+                if full and not broken:      # our own concurrency limit, not a gateway signal: no cooldown. Waiting can help,
+                    # so the mix is capacity (busy, or failed+retryable once work was spent), naming every group
+                    raise self._unavailable(job, ("at the concurrency limit: " + ", ".join(full)) if kinds == {"full"}
+                                            else "no model group free: " + named)
                 if kinds == {"broken"}:
                     raise _Stop("failed", "gateway error from every model group: " + named[:300], True)
                 # A mix: say what happened to every group. Retryable only if a group failed on an error.

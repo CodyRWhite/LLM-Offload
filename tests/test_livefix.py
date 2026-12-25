@@ -167,3 +167,27 @@ def test_a_job_keeps_the_original_trailing_blank_lines(repo, tmp_path):
     cfg, p = pool(tmp_path, gw)
     assert go(p, repo)["status"] == "done"
     assert (repo / "docs" / "a.md").read_text().endswith("sentence.\n\n\n")
+
+
+# ---------------------------------------------------------------- e (follow-up). our own concurrency limit in a mix
+def test_a_full_group_plus_an_empty_reply_is_capacity_not_a_permanent_failure(repo, tmp_path):
+    gw = FakeGateway()
+    gw.scale_prompt_tokens = False
+    gw.default_response = EMPTY
+    cfg, p = pool(tmp_path, gw)
+    p.router.begin_call = lambda m: m != "a"          # group a is at its concurrency limit when the call is made
+    res = go(p, repo)
+    assert res["status"] == "failed" and res["retryable"] is True        # work was spent on b: capacity lost, waiting helps
+    assert "a: at its concurrency limit" in res["reason"] and "b: empty answer" in res["reason"]
+    assert not p.router.in_cooldown() and unchanged(repo)
+
+
+def test_a_full_group_plus_a_too_big_group_is_busy_without_a_cooldown(repo, tmp_path):
+    gw = FakeGateway()
+    gw.status_by_model = {"b": 400}
+    gw.error_body = {"error": {"message": "This model's maximum context length is 6000 tokens"}}
+    cfg, p = pool(tmp_path, gw)
+    p.router.begin_call = lambda m: m != "a"
+    res = go(p, repo)
+    assert res["status"] == "busy" and "a: at its concurrency limit" in res["reason"] and "b: the prompt does not fit" in res["reason"]
+    assert not p.router.in_cooldown() and unchanged(repo)
