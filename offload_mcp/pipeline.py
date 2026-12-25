@@ -24,6 +24,7 @@ from .paths import PathError, canonical_path
 from .prompts import build_critic_messages, build_draft_messages, issues_to_errors
 from .router import NoCapacityError, Router
 from .telemetry import CallStat, Telemetry, build_record
+from .tokens import cut_reason, estimate_messages, estimate_tokens, min_prompt_tokens
 from .validate import validate
 
 log = logging.getLogger("offload.pipeline")
@@ -83,6 +84,11 @@ class Pipeline:
         self.cfg, self.backend, self.router, self.telemetry = cfg, backend, router, telemetry
         self.leases = leases or LeaseClient(cfg.lease)
         self._targets: set[str] = set()    # files that a running job of this process may write
+        no_ctx = cfg.groups_without_context()
+        if no_ctx:    # once per process, at start
+            log.warning("model group(s) without context_tokens: %s. A prompt too long for them cannot be checked "
+                        "before the call, and Ollama cuts such a prompt without an error. Set groups.<name>."
+                        "context_tokens to the context the server really runs with.", ", ".join(no_ctx))
 
     # ------------------------------------------------------------------ public
     async def run(self, *, task: str, brief: str, paths: list[str], repo: str,
@@ -159,8 +165,7 @@ class Pipeline:
              file_bytes: int, job: _Job | None = None, draft: bool = False) -> list[str]:
         """Narrow `models` to the groups whose context window and file limit can take this call."""
         rc = self.cfg.router
-        chars = sum(len(m["content"]) for m in messages)
-        need = chars / rc.chars_per_token + out_tokens + rc.context_reserve_tokens
+        need = estimate_messages(messages, rc) + out_tokens + rc.context_reserve_tokens
         eff = job.effort if job is not None and draft else None
         fits = self.router.fit(models, need, file_bytes, keep_order=bool(eff))
         if not fits:
@@ -192,13 +197,14 @@ class Pipeline:
                 broken: list[str] = []
                 full: list[str] = []
                 too_big: list[str] = []
+                cut: list[str] = []
                 retry_after: float | None = None
                 for model in slot.models:
                     if not self.router.begin_call(model):    # filled up since we were admitted
                         full.append(model)
                         continue
                     try:
-                        res = await self.backend.chat(model, messages, meta)
+                        res = await self.backend.chat(model, messages, meta, self.cfg.request_extra_body(model))
                     except BusyError as e:
                         log.warning("%s call: %s", stage, e)
                         busy.append(model)
@@ -219,6 +225,13 @@ class Pipeline:
                         continue
                     finally:
                         self.router.end_call(model)
+                    why_cut = self._cut(model, messages, res, out_tokens)
+                    if why_cut:
+                        # Not a capacity signal: no cooldown, no speed sample. The reply is never used.
+                        log.warning("%s reply from %s discarded: %s", stage, model, why_cut)
+                        job.calls.append(self._stat(stage, model, res, job.rounds))   # it did cost compute
+                        cut.append(f"{model}: {why_cut}")
+                        continue
                     ct = res.completion_tokens
                     if ct is None:     # no usage block: estimate from the text, only to learn the speed
                         ct = max(1, int(len(res.text) / self.cfg.router.chars_per_token))
@@ -231,6 +244,9 @@ class Pipeline:
                     if broken:
                         why += "; errors from " + "; ".join(broken)
                     raise self._unavailable(job, why)
+                if cut and not (busy or broken or full):
+                    raise _Stop("failed", "the server cut the prompt (it did not refuse it); the reply was discarded: "
+                                + "; ".join(cut)[:300], False)
                 if too_big and not (busy or broken or full):
                     raise _Stop("failed", "the prompt does not fit the context window of any model group ("
                                 + ", ".join(too_big) + ")", False)
@@ -239,6 +255,17 @@ class Pipeline:
                 raise _Stop("failed", "gateway error from every model group: " + "; ".join(broken)[:300], True)
         except NoCapacityError as nc:
             raise self._unavailable(job, nc.reason, nc.best_est_wait_s) from None
+
+    def _cut(self, model: str, messages: list[dict[str, str]], res: ChatResult, out_tokens: float) -> str | None:
+        """Why the reply came from a shortened prompt (see tokens.cut_reason), or None. Without a usage
+        block nothing can be compared: such a reply is not protected by this check."""
+        rc = self.cfg.router
+        if not rc.cut_check:
+            return None
+        g = self.cfg.group(model)
+        return cut_reason(prompt_tokens=res.prompt_tokens, completion_tokens=res.completion_tokens,
+                          cached_tokens=res.cached_tokens, context_tokens=g.context_tokens if g else None,
+                          floor_tokens=min_prompt_tokens(messages, rc), out_tokens=out_tokens)
 
     @staticmethod
     def _stat(stage: str, model: str, res: ChatResult, rnd: int) -> CallStat:
@@ -319,11 +346,11 @@ class Pipeline:
                         "answer, so it cannot be edited here; use a cloud subagent: " + ", ".join(marked[:5]), False)
         file_bytes = max((len(t.encode("utf-8")) for t in [*(o for o in originals.values() if o), *context.values()]),
                          default=0)
-        target_tokens = sum(len(o) for o in originals.values() if o) / self.cfg.router.chars_per_token
+        rc = self.cfg.router
+        target_tokens = sum(estimate_tokens(o, rc) for o in originals.values() if o)
 
-        est_tokens = int(sum(len(t) for t in [brief, *context.values(), *(o for o in originals.values() if o)])
-                         / self.cfg.router.chars_per_token + target_tokens * 1.15
-                         + self.cfg.router.context_reserve_tokens)
+        est_tokens = int(sum(estimate_tokens(t, rc) for t in [brief, *context.values(), *(o for o in originals.values() if o)])
+                         + target_tokens * 1.15 + rc.context_reserve_tokens)
         # Ask only for groups that can take the job: the service may reserve a slot on any of them.
         first = build_draft_messages(task=task, brief=brief, allowed_paths=allowed, context=context, targets=originals)
         draft_models = self._fit(draft_models, first, target_tokens * 1.15, file_bytes, job, True)

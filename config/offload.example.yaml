@@ -20,11 +20,16 @@ models:                                 # preference lists per task, best first:
 
 # One entry per model group, describing that server class. Everything is optional; a group left out,
 # or a field left out, means "no limit" / "learn it", which is how older configs worked.
+# BUT set context_tokens for every group: Ollama does NOT refuse a prompt that is too long, it silently
+# cuts it (HTTP 200, part of the prompt missing). Without context_tokens a group is not checked before
+# the call (a warning at start, and offload_status lists it under no_context_limit). Keep it equal to
+# the context the server really runs with (OLLAMA_CONTEXT_LENGTH).
 groups:
   small:
     context_tokens: 8192                # the context window the server really runs with (prompt + output)
     max_file_bytes: 16384               # largest file this group is given (default: pipeline.max_file_bytes)
     concurrency: 1                      # concurrent calls its server can take
+    # extra_body: {num_ctx: 8192}       # request fields for this group only, merged over gateway.extra_body
     # tps: 25                           # optional seed tokens/sec; without it the speed is learned from the first reply
   medium:
     context_tokens: 16384
@@ -44,7 +49,11 @@ router:
                                         # (a longer Retry-After from the gateway wins, capped at 300 s)
   ewma_alpha: 0.3                       # weight of the newest tokens/sec sample
   route: list                           # "list": try fitting groups in the order above; "smallest_fit": smallest context first
-  chars_per_token: 3.5                  # to estimate whether a job fits a group's context
+  chars_per_token: 3.5                  # to estimate whether a job fits a group's context (letters and spaces)
+  dense_estimate: true                  # digits count 1 token, punctuation 0.7, non-ASCII 1, hex/base64 runs 0.9: numbers, JSON, dense code and
+                                        # non-English text are not under-counted. false: plain length / chars_per_token
+  cut_check: true                       # discard a reply whose usage shows the server cut the prompt (never applied)
+  cut_min_chars_per_token: 6            # fewer prompt tokens than characters / this are implausible; real text is 2-5
   context_reserve_tokens: 1500          # headroom for the system prompt and a model's thinking
   min_sample_tokens: 200                # shorter replies do not change the learned speed (they mostly measure prompt reading)
   relearn_after_s: 300                  # a learned speed that keeps a group out is forgotten after this long

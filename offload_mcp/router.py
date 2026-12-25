@@ -273,5 +273,7 @@ class Router:
             "slots": self.slots,
             "cooldown_s": round(self.cooldown_remaining(), 1),
             "models": models,
+            # compact: only present when some group in use has no context_tokens (too-long prompts unchecked)
+            **({"no_context_limit": no_ctx} if (no_ctx := self.cfg.groups_without_context()) else {}),
             **({"effort": self.cfg.router.effort} if self.cfg.router.effort is not None else {}),
         }

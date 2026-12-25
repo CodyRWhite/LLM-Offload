@@ -69,6 +69,9 @@ class GroupCfg(BaseModel):
     max_file_bytes: int | None = None    # largest file this group is given (default: pipeline.max_file_bytes)
     concurrency: int | None = None       # concurrent calls this group's servers can take
     tps: float | None = None             # seed tokens/sec until real responses refine it
+    # Request fields for this group's calls, merged over gateway.extra_body (this group's value wins), e.g.
+    # {num_ctx: 16384} or a server option that refuses a too-long prompt instead of cutting it.
+    extra_body: dict[str, Any] = Field(default_factory=dict)
 
 
 class GatewayCfg(BaseModel):
@@ -108,7 +111,16 @@ class RouterCfg(BaseModel):
     # Order in which the groups that fit a job are tried: "list" = as written in models.*,
     # "smallest_fit" = smallest context first, so small jobs leave the big servers free.
     route: Literal["list", "smallest_fit"] = "list"
-    chars_per_token: float = 3.5       # to estimate prompt/output size from text
+    chars_per_token: float = 3.5       # to estimate prompt/output size from text (letters and spaces; digits, punctuation, non-ASCII and hash-like runs count more under dense_estimate)
+    # true: an ASCII digit counts 1 token (Qwen-family tokenizers split numbers into single digits), ASCII
+    # punctuation 0.7, a non-ASCII character 1, and a long space-free run with digits (hex, UUID, base64) 0.9 per
+    # character, so numbers, JSON, dense code and non-English text are not under-estimated. false: plain length / chars_per_token as in older versions.
+    dense_estimate: bool = True
+    # After a reply: treat it as coming from a shortened prompt (discard it) when the usage block shows it.
+    # A text of N characters (runs of one repeated character counted as two) must be counted as at least
+    # N / cut_min_chars_per_token prompt tokens. Real text is 2-5 characters per token, so 6 leaves room.
+    cut_check: bool = True
+    cut_min_chars_per_token: float = Field(6.0, gt=0)
     context_reserve_tokens: int = 1500 # headroom for the system prompt and a model's thinking
     # Effort routing (optional, off when None): a job's fallback_model label (haiku, sonnet, opus, or a
     # full model ID with exactly one of them as a whole word part) picks the draft groups, best first.
@@ -233,6 +245,19 @@ class Config(BaseModel):
             return v
         hits = {w for w in re.split(r"[^a-z0-9]+", v) if w in eff}
         return hits.pop() if len(hits) == 1 else None
+
+    def request_extra_body(self, name: str) -> dict[str, Any]:
+        """gateway.extra_body with the group's own extra_body merged over it (top-level keys)."""
+        g = self.groups.get(name)
+        return {**self.gateway.extra_body, **(g.extra_body if g else {})}
+
+    def groups_without_context(self) -> list[str]:
+        """Groups named in models.* (draft, critic and effort lists) that have no context_tokens: no
+        pre-send size check is possible for them."""
+        used: list[str] = []
+        for names in [*self.models.draft.values(), self.models.critic, *(self.router.effort or {}).values()]:
+            used += names
+        return [n for n in dict.fromkeys(used) if not ((g := self.groups.get(n)) and g.context_tokens)]
 
     def group_max_file_bytes(self, name: str) -> int:
         g = self.groups.get(name)

@@ -20,6 +20,7 @@ except ImportError:  # pragma: no cover - sandbox without httpx
     import httpx2 as httpx  # type: ignore[no-redef]
 
 from .config import GatewayCfg
+from .tokens import cached_extra
 
 log = logging.getLogger("offload.backend")
 
@@ -28,7 +29,7 @@ H_MODEL_ID = "x-litellm-model-id"
 H_DURATION = "x-litellm-response-duration-ms"
 H_CALL_ID = "x-litellm-call-id"
 BODY_LIMIT = 300
-_CONTEXT_RE = re.compile(r"context[ _-]?(length|window)|maximum context|too many tokens|input is too long|"
+_CONTEXT_RE = re.compile(r"context[ _-]?(length|window|size)|maximum context|too many tokens|input is too long|"
                          r"prompt is too long|exceeds? the (maximum|max) ", re.IGNORECASE)
 
 
@@ -84,6 +85,7 @@ class ChatResult:
     call_id: str | None = None
     wall_s: float = 0.0
     finish_reason: str | None = None   # "stop", "length" (cut off by the token limit), ...
+    cached_tokens: int = 0             # prompt tokens the gateway reports apart from prompt_tokens (see tokens.cached_extra)
 
 
 def default_end_user_id() -> str:
@@ -160,10 +162,14 @@ class GatewayBackend:
             return False
         return r.status_code == 200
 
-    async def chat(self, model: str, messages: list[dict[str, str]], meta: CallMeta) -> ChatResult:
+    async def chat(self, model: str, messages: list[dict[str, str]], meta: CallMeta,
+                   extra_body: dict[str, Any] | None = None) -> ChatResult:
+        """`extra_body`: the request fields for this call (gateway.extra_body merged with the group's);
+        default gateway.extra_body."""
         url = self.base_url + "/v1/chat/completions"
         payload: dict[str, Any] = {"model": model, "messages": messages, "stream": False,
-                                   "temperature": self.cfg.temperature, **self.cfg.extra_body}
+                                   "temperature": self.cfg.temperature,
+                                   **(self.cfg.extra_body if extra_body is None else extra_body)}
         headers = self._headers(meta)
         t0 = time.monotonic()
         try:
@@ -207,4 +213,5 @@ class GatewayBackend:
             node=_node_host(h.get(H_NODE)), model_id=h.get(H_MODEL_ID), duration_ms=duration_ms,
             call_id=h.get(H_CALL_ID), wall_s=wall,
             finish_reason=finish if isinstance(finish, str) else None,
+            cached_tokens=cached_extra(usage),
         )
