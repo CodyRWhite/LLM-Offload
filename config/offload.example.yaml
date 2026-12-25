@@ -30,6 +30,8 @@ groups:
     max_file_bytes: 16384               # largest file this group is given (default: pipeline.max_file_bytes)
     concurrency: 1                      # concurrent calls its server can take
     # extra_body: {num_ctx: 8192}       # request fields for this group only, merged over gateway.extra_body
+    # extra_body: {max_tokens: 8192}    # no default limit is set. Thinking counts towards it: leave room for the thinking and the whole file.
+    #                                   # A run that hits it is discarded and the next group is tried (finish_reason length)
     # tps: 25                           # optional seed tokens/sec; without it the speed is learned from the first reply
   medium:
     context_tokens: 16384
