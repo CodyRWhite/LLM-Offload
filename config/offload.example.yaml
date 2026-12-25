@@ -53,7 +53,7 @@ router:
   route: list                           # "list": try fitting groups in the order above; "smallest_fit": smallest context first
   chars_per_token: 3.5                  # to estimate whether a job fits a group's context (letters and spaces)
   dense_estimate: true                  # digits count 1 token, punctuation 0.7, non-ASCII 1, hex/base64 runs 0.9: numbers, JSON, dense code and
-                                        # non-English text are not under-counted. false: plain length / chars_per_token
+                                        # non-English text are counted higher (still up to 4% low for numeric data in one test). false: plain length / chars_per_token
   cut_check: true                       # discard a reply whose usage shows the server cut the prompt (never applied)
   cut_min_chars_per_token: 6            # fewer prompt tokens than characters / this are implausible; real text is 2-5
   context_reserve_tokens: 1500          # headroom for the system prompt and a model's thinking
