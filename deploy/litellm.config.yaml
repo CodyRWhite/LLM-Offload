@@ -31,7 +31,8 @@
 # `shift: false` crashed the whole Ollama server (seen twice on a live server; text-only requests were fine).
 # Without it, Ollama may drop the older half of the context while a long answer is written, with HTTP 200 and
 # no notice; offload-mcp then discards the reply because prompt plus completion tokens reached `context_tokens`
-# (README). A chat UI on the same gateway has no such check, so a long answer there may be missing its start.
+# (README). A chat UI on the same gateway has no such check, so there
+# the model can lose track of the earlier conversation unnoticed.
 # Keep `api_base` addresses stable: if a server's address changes, it looks offline.
 #
 # Cost: local models are deliberately left unpriced ($0). Savings are calculated by the
