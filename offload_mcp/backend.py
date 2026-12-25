@@ -29,7 +29,7 @@ H_MODEL_ID = "x-litellm-model-id"
 H_DURATION = "x-litellm-response-duration-ms"
 H_CALL_ID = "x-litellm-call-id"
 BODY_LIMIT = 300
-_CONTEXT_RE = re.compile(r"context[ _-]?(length|window)|maximum context|too many tokens|input is too long|"
+_CONTEXT_RE = re.compile(r"context[ _-]?(length|window|size)|maximum context|too many tokens|input is too long|"
                          r"prompt is too long|exceeds? the (maximum|max) ", re.IGNORECASE)
 
 

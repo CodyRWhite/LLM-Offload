@@ -132,11 +132,18 @@ def test_absurd_retry_after_is_capped_and_garbage_ignored(repo, tmp_path):
     assert 28 <= p2.router.cooldown_remaining() <= 30
 
 
-def test_context_window_error_from_a_small_group_moves_to_the_next(repo, tmp_path):
+@pytest.mark.parametrize("message", [
+    "litellm.ContextWindowExceededError: Input length (9000 tokens) exceeds the maximum context length (8192).",
+    # the wordings of two models on Ollama with truncate: false, as seen through a live LiteLLM
+    "litellm.BadRequestError: Ollama_chatException - the prompt is longer than the context length currently "
+    "available to the model; shorten the prompt",
+    "litellm.BadRequestError: Ollama_chatException - request (13788 tokens) exceeds the available context size "
+    "(8192 tokens), try increasing it",
+])
+def test_context_window_error_from_a_small_group_moves_to_the_next(repo, tmp_path, message):
     gw = FakeGateway()
     gw.status_by_model = {"qwen3-coder-next": 400}
-    gw.error_body = {"error": {"message": "litellm.ContextWindowExceededError: Input length (9000 tokens) "
-                                          "exceeds the maximum context length (8192).", "code": "400"}}
+    gw.error_body = {"error": {"message": message, "code": "400"}}
     gw.responses = [GOOD, "[]"]
     cfg, p = build(tmp_path, gw)
     res = go(p, repo)
