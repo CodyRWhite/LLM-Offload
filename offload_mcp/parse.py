@@ -81,19 +81,25 @@ def parse_draft(text: str) -> Draft:
         d.files[path] = m.group(2) + "\n"
     n_open = len(_OPEN.findall(text))
     if not matches:
-        d.errors.append("no <<<FILE path>>> ... <<<END>>> blocks found in output")
+        d.errors.append("no <<<FILE path>>> ... <<<END>>> blocks found in output: send only FILE blocks "
+                        "(<<<FILE path>>> ... <<<END>>>) and one SUMMARY line")
     elif n_open != len(matches):
         d.errors.append("unterminated or malformed FILE block (missing <<<END>>>)")
     elif len(_END.findall(text)) != len(matches):
         # the block was closed at the first one, so the rest of that file would be lost
         d.errors.append("a line <<<END>>> inside a file body, or one too many: write <<<END>>> once per file, at its end")
     outside = _BLOCK.sub("", text)
-    stray = [ln for ln in outside.splitlines()
+    # Chatter BEFORE the first block ("Understood, here is the file:") cannot be the rest of a block that an
+    # END line closed early (that always lands after a block), so it is ignored. Text between or after the
+    # blocks is still rejected.
+    first = _BLOCK.search(text)
+    after_first = _BLOCK.sub("", text[first.start():]) if first else outside
+    stray = [ln for ln in after_first.splitlines()
              if ln.strip() and not _SUMMARY.match(ln) and not ln.strip().startswith("```")]
     if matches and not d.errors and stray:
         # An END line inside a file body closes the block early and leaves the rest of the body here.
-        d.errors.append("text outside the FILE blocks (after <<<END>>>?): output nothing but FILE blocks and one "
-                        "SUMMARY line; a line <<<END>>> must not appear inside a file")
+        d.errors.append("text outside the FILE blocks, between or after them (after <<<END>>>?): only FILE blocks and one SUMMARY "
+                        "line may be sent; a line <<<END>>> must not appear inside a file")
     sm = _SUMMARY.search(outside)
     if sm:
         d.summary = sm.group(1).strip()

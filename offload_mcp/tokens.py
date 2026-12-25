@@ -104,7 +104,8 @@ def cached_extra(usage: dict) -> int:
 
 
 def cut_reason(*, prompt_tokens: int | None, completion_tokens: int | None, cached_tokens: int,
-               context_tokens: int | None, floor_tokens: float, out_tokens: float) -> str | None:
+               context_tokens: int | None, floor_tokens: float, out_tokens: float,
+               finish_reason: str | None = None) -> str | None:
     """Why this reply must be treated as coming from a cut prompt, or None.
 
     Without a usage block there is nothing to compare: None (unprotected). Rules:
@@ -112,13 +113,20 @@ def cut_reason(*, prompt_tokens: int | None, completion_tokens: int | None, cach
     2. prompt plus completion reached the context window (the start may have been shifted out while
        writing, or the prompt was cut to leave room);
     3. the prompt as counted leaves less room than the answer is expected to need (a server cuts a
-       prompt down to just under the window, so this also catches a small cut)."""
+       prompt down to just under the window, so this also catches a small cut).
+
+    A reply that ended with finish_reason "length" ran out of room while writing (often while thinking), which
+    would trip rules 2 and 3 for an intact prompt. Only rule 1 is certain then; the caller reports the "length"
+    ending as what it is (a cut prompt that ends this way still fails rule 1 or, with a count that looks plausible, is
+    not distinguishable from a long answer)."""
     if prompt_tokens is None:
         return None
     seen = prompt_tokens + cached_tokens
     if seen < floor_tokens:
         return (f"the server counted {seen} prompt tokens but the text sent holds at least "
                 f"{floor_tokens:.0f}: part of the prompt was dropped")
+    if finish_reason == "length":
+        return None
     if context_tokens:
         if completion_tokens is not None and seen + completion_tokens >= context_tokens:
             return (f"prompt ({seen}) plus completion ({completion_tokens}) tokens reached the context "
