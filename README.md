@@ -314,6 +314,28 @@ Apply `deploy/ollama.env` (or the systemd override `deploy/ollama-override.conf`
 
 Model tags are config, not code.
 
+### Free memory: one PC per group
+
+For desktop PCs that also play games or encode video. With `memory` set, the PC of a group is asked for its free memory right before each call, and only a PC with room gets it:
+
+```yaml
+groups:
+  medium:
+    context_tokens: 16384
+    concurrency: 1
+    memory:
+      url: "http://192.0.2.10:8765/"     # a small server on that PC, not the model server
+      min_available_mb: 16500            # to load the model
+      min_available_loaded_mb: 3500      # while it is loaded already
+      min_swap_free_mb: 0
+      required: true                     # no answer: do not use this group
+```
+
+- The answer is `{"mem_available_mb": N, "swap_free_mb": N, "swap_total_mb": N}`, and `"model_loaded": 1` or `0` if the PC knows it. The ClaudeBox `claudebox-offload` plugin ships such a server.
+- The groups keep the order of `models.*` or `router.effort`. The first one with room gets the job; a 429 or 5xx from the gateway means that its PC is not free, and the next one is tried. The later rounds and the review stay with the PC that has the model loaded.
+- A PC that is off costs 2 seconds, once per job. When none is free, the job is `busy` with "no model PC is free" and what each one said.
+- `OFFLOAD_GROUP_MEMORY` (JSON, `{"medium": {"url": ..., "min_available_mb": ...}}`) sets the same for whoever starts the process; it wins over the file.
+
 ### Shared limit across sessions (optional)
 
 `max_agent_slots` counts per process, and every Claude session starts its own process. To enforce one total across sessions, run a lease service that follows [docs/LEASE-API.md](docs/LEASE-API.md) and set `lease.url`. A job then asks for a lease before its first model call and releases it afterwards. If the service says there is no capacity the job returns `busy`; if it cannot be reached the job runs under a local limit of one slot per process and the result is marked `unbudgeted` (or returns `busy`, with `lease.required`). A rejected token (401, 403) fails the job, so revoking a token stops that machine. The lease is renewed while the job runs, given back when it ends or is cancelled, and when the service names a group the job uses only that one. Critic calls are not covered by the lease. A gateway-side limit (a parallel-request limit per virtual key and per deployment in LiteLLM) works without this client.
@@ -401,7 +423,7 @@ Early software (v0.1).
 - The one-job-per-file rule holds inside one process. Two sessions that finish at the same moment are caught by the comparison before writing, except within the last few milliseconds.
 - A request that is cancelled in the instant the files are being written still leaves the edit in the working tree.
 - Size routing uses a character-count estimate of tokens (`chars_per_token`, with a higher count for punctuation and non-ASCII text), not a tokenizer; it can come out slightly low for numeric data. The check for a cut prompt is only as good as the usage block of the server; see [Prompts that are too long](#prompts-that-are-too-long).
-- **Free memory on a model server is not checked.** Loading a model on a desktop PC can need far more system memory for a moment than while it runs, and offload-mcp does not look at a server's free memory. Known gap: keep other heavy work off a server while a model loads, or load models ahead of time.
+- **Free memory on a model server is only checked with `groups.<name>.memory`** (see [Free memory](#free-memory-one-pc-per-group)). Without it, keep other heavy work off a server while a model loads, or load models ahead of time.
 - Prompts have not been tuned on real Qwen output. Check the first drafts carefully.
 - The `streamable-http` transport has not been exercised.
 - The `--help` flag check is off until you allow-list commands.

@@ -1,15 +1,19 @@
 """Configuration models (pydantic) and YAML loading."""
 from __future__ import annotations
 
+import json
+import logging
 import os
 import re
 from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+log = logging.getLogger("offload.config")
 ENV_CONFIG = "OFFLOAD_CONFIG"
+ENV_GROUP_MEMORY = "OFFLOAD_GROUP_MEMORY"   # JSON {"<group>": {the fields of MemoryCfg}}, over groups.<name>.memory
 DEFAULT_CONFIG_PATH = "config/offload.yaml"
 
 DEFAULT_FLAG_PATTERNS = [
@@ -59,6 +63,18 @@ class ModelsCfg(BaseModel):
     critic: list[str] = Field(default_factory=lambda: ["qwen3:32b"])
 
 
+class MemoryCfg(BaseModel):
+    """What the PC of a group must have free before a call (see memory.py). The url is its own small server
+    (ClaudeBox ships one), not the model server."""
+
+    model_config = ConfigDict(extra="forbid")
+    url: str = Field(pattern=r"^https?://[^\s\\@#]+$")
+    min_available_mb: float = Field(ge=0)
+    min_available_loaded_mb: float | None = Field(None, ge=0)   # counts instead while the model is loaded already
+    min_swap_free_mb: float = Field(0, ge=0)
+    required: bool = True                # no answer: true = the group is not used, false = it is
+
+
 class GroupCfg(BaseModel):
     """One named LiteLLM model group, i.e. one pool member (or class of members) with its own size.
 
@@ -69,6 +85,7 @@ class GroupCfg(BaseModel):
     max_file_bytes: int | None = None    # largest file this group is given (default: pipeline.max_file_bytes)
     concurrency: int | None = None       # concurrent calls this group's servers can take
     tps: float | None = None             # seed tokens/sec until real responses refine it
+    memory: MemoryCfg | None = None      # ask its PC for free memory before every call; without room the next group is tried
     # Request fields for this group's calls, merged over gateway.extra_body (this group's value wins), e.g.
     # {num_ctx: 16384} or a server option that refuses a too-long prompt instead of cutting it.
     extra_body: dict[str, Any] = Field(default_factory=dict)
@@ -285,6 +302,16 @@ def load_config(path: str | os.PathLike[str] | None = None) -> Config:
         )
     data = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
     cfg = Config.model_validate(data)
+    raw = os.environ.get(ENV_GROUP_MEMORY, "").strip()
+    if raw:      # from whoever starts this process and keeps these settings elsewhere
+        checks = json.loads(raw)
+        if not isinstance(checks, dict):
+            raise ValueError(f"${ENV_GROUP_MEMORY}: expected an object")
+        for name, fields in checks.items():
+            if name in cfg.groups:
+                cfg.groups[name].memory = MemoryCfg.model_validate(fields)
+            else:
+                log.warning("$%s names a group that is not in groups: %s", ENV_GROUP_MEMORY, str(name)[:80])
     cfg.base_dir = p.resolve().parent
     return cfg
 

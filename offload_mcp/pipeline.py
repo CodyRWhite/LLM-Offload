@@ -20,6 +20,7 @@ from .config import Config
 from .flags import compute_flags, file_patch
 from .keep import Unsure, has_frame_lines, keep_only_the_change, strip_frame
 from .lease import LeaseBusy, LeaseClient, LeaseHandle, LeaseRejected
+from .memory import no_room
 from .parse import has_markers, parse_draft, parse_issues
 from .paths import PathError, canonical_path
 from .prompts import build_critic_messages, build_draft_messages, issues_to_errors
@@ -54,6 +55,10 @@ class _Job:
     critic_note: str = ""
     budget: str | None = None     # leased | lost | unbudgeted | None (no lease service configured)
     lease: LeaseHandle | None = None
+    # Only with memory checks: groups that turned out not to be free during this job, and why. They are not
+    # tried again, so a PC that is off or busy costs its delay once; and `last`, whose model is loaded now.
+    out: dict[str, str] = field(default_factory=dict)
+    last: str | None = None
 
     @property
     def node(self) -> str | None:
@@ -81,9 +86,11 @@ def default_job_id(task: str) -> str:
 
 class Pipeline:
     def __init__(self, cfg: Config, backend: GatewayBackend, router: Router, telemetry: Telemetry,
-                 leases: LeaseClient | None = None) -> None:
+                 leases: LeaseClient | None = None, memory_transport: Any = None) -> None:
         self.cfg, self.backend, self.router, self.telemetry = cfg, backend, router, telemetry
         self.leases = leases or LeaseClient(cfg.lease)
+        self.memory = {name: g.memory for name, g in cfg.groups.items() if g.memory}
+        self._memory_transport = memory_transport
         self._targets: set[str] = set()    # files that a running job of this process may write
         no_ctx = cfg.groups_without_context()
         if no_ctx:    # once per process, at start
@@ -145,7 +152,8 @@ class Pipeline:
     def _stopped(self, job: _Job, job_id: str, s: _Stop) -> dict[str, Any]:
         res: dict[str, Any] = {
             "status": s.status, "job_id": job_id, "route": s.status, "fallback_model": job.fallback_model,
-            "node": None, "model": None,
+            # the last group that worked on it: a record of what became of the jobs on each server needs that
+            "node": job.calls[-1].node if job.calls else None, "model": job.calls[-1].model if job.calls else None,
             "summary": "", "diffstat": None, "flagged": [], "patch_path": None,
             "rounds": job.rounds, "reason": s.reason[:400],
         }
@@ -161,6 +169,21 @@ class Pipeline:
         if not job.calls:
             return _Stop("busy", reason, best_est_wait_s=best)
         return _Stop("failed", f"local capacity lost: {reason}", True)
+
+    async def _with_room(self, job: _Job, models: list[str]) -> list[str]:
+        """Those of `models` whose PC has room now, in the same order, but first the one that this job used
+        last (its model is loaded). Without memory settings: `models` as it is."""
+        if not self.memory:
+            return models
+        ask = {m: self.memory[m] for m in models if m in self.memory and m not in job.out}
+        job.out |= await no_room(ask, self._memory_transport)
+        free = [m for m in models if m not in job.out]
+        if not free:
+            raise self._none_free(job, models)
+        return sorted(free, key=lambda m: m != job.last)
+
+    def _none_free(self, job: _Job, models: list[str]) -> _Stop:
+        return self._unavailable(job, "no model PC is free: " + "; ".join(f"{m}: {job.out[m]}" for m in models if m in job.out))
 
     def _fit(self, models: list[str], messages: list[dict[str, str]], out_tokens: float,
              file_bytes: int, job: _Job | None = None, draft: bool = False) -> list[str]:
@@ -191,7 +214,7 @@ class Pipeline:
         about the others and starts no cooldown."""
         meta = CallMeta(job.job_id, job.task, stage, job.rounds, job.fallback_model,
                         job.effort if stage == "draft" else None)
-        models = self._fit(models, messages, out_tokens, file_bytes, job, stage == "draft")
+        models = await self._with_room(job, self._fit(models, messages, out_tokens, file_bytes, job, stage == "draft"))
         try:
             async with self.router.acquire(kind, models, max_wait_s, out_tokens=out_tokens) as slot:
                 busy: list[str] = []
@@ -264,11 +287,18 @@ class Pipeline:
                     if ct is None:     # no usage block: estimate from the text, only to learn the speed
                         ct = max(1, int(len(res.text) / self.cfg.router.chars_per_token))
                     self.router.record_result(model, ct, res.duration_ms, res.wall_s, kind)
+                    job.last = model
+                    if self.memory:
+                        job.out |= {m: w for m, w in what.items() if m in busy or m in broken}
                     return model, res
                 named = "; ".join(f"{m}: {w}" for m, w in what.items())[:600]
+                if self.memory:       # one PC per group: an error of the server means that the PC is not free either
+                    job.out |= {m: w for m, w in what.items() if m in busy or m in broken}
+                if busy and not bound:
+                    self.router.cooldown(retry_after)     # only a 429/503 is a capacity signal
+                if self.memory and set(what) == {*busy, *broken}:
+                    raise self._none_free(job, [*job.out])
                 if busy:
-                    if not bound:
-                        self.router.cooldown(retry_after)     # only a 429/503 is a capacity signal
                     others = "; ".join(f"{m}: {w}" for m, w in what.items() if m not in busy)
                     raise self._unavailable(job, "gateway busy (429/503) for " + ", ".join(busy)
                                             + (f"; also {others}"[:500] if others else ""))
@@ -400,6 +430,8 @@ class Pipeline:
         # Ask only for groups that can take the job: the service may reserve a slot on any of them.
         first = build_draft_messages(task=task, brief=brief, allowed_paths=allowed, context=context, targets=originals)
         draft_models = self._fit(draft_models, first, target_tokens * 1.15, file_bytes, job, True)
+        if self.leases.enabled:      # no slot on a PC that has no room
+            draft_models = await self._with_room(job, draft_models)
         groups = self.router.ready(task, draft_models, max_wait_s, target_tokens * 1.15) or draft_models
         try:
             async with self.leases.hold(job_id=job_id, task=task, groups=groups, est_tokens=est_tokens,
