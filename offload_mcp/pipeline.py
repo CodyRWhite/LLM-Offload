@@ -18,6 +18,7 @@ from .backend import (BackendError, BusyError, CallMeta, ChatResult, ContextTooL
                       GatewayDownError, JobFailedError)
 from .config import Config
 from .flags import compute_flags, file_patch
+from .keep import Unsure, has_frame_lines, keep_only_the_change, strip_frame
 from .lease import LeaseBusy, LeaseClient, LeaseHandle, LeaseRejected
 from .parse import has_markers, parse_draft, parse_issues
 from .paths import PathError, canonical_path
@@ -379,9 +380,19 @@ class Pipeline:
         if marked:
             raise _Stop("failed", "the file contains the markers (<<<FILE ...>>>, <<<END>>>) that separate files in a model's "
                         "answer, so it cannot be edited here; use a cloud subagent: " + ", ".join(marked[:5]), False)
+        framed = [p for p, t in originals.items() if t and has_frame_lines(t)]
+        if framed:
+            raise _Stop("failed", "the file has lines like those that frame a file in the prompt (=== ... TARGET FILE ... ===), "
+                        "so they could not be told apart in the answer; use a cloud subagent: " + ", ".join(framed[:5]), False)
+        mixed = [p for p, f in formats.items() if f.mixed]
+        if mixed:
+            raise _Stop("failed", "the file has both kinds of line end (LF and CRLF), so unchanged lines could not be kept as "
+                        "they are; use a cloud subagent: " + ", ".join(mixed[:5]), False)
         file_bytes = max((len(t.encode("utf-8")) for t in [*(o for o in originals.values() if o), *context.values()]),
                          default=0)
         rc = self.cfg.router
+        if max_wait_s is None and sum(len(o.encode("utf-8")) for o in originals.values() if o) > rc.large_bytes:
+            max_wait_s = max(rc.max_wait_s, rc.max_wait_large_s)
         target_tokens = sum(estimate_tokens(o, rc) for o in originals.values() if o)
 
         est_tokens = int(sum(estimate_tokens(t, rc) for t in [brief, *context.values(), *(o for o in originals.values() if o)])
@@ -409,7 +420,8 @@ class Pipeline:
                     stat = self._stat("draft", model, res, rnd)
                     job.calls.append(stat)
                     draft = parse_draft(res.text)
-                    errs = list(draft.errors)
+                    draft.files, put_back, unsure = await asyncio.to_thread(self._only_the_change, draft.files, originals)
+                    errs = [*draft.errors, *unsure]
                     files: dict[str, str] = {}
                     warnings = []
                     if draft.files:
@@ -425,6 +437,9 @@ class Pipeline:
                         log.info("job %s round %d rejected: %s", job_id, rnd, errs[:3])
                         continue
                     changes = {p: (originals[p], t) for p, t in files.items() if originals[p] != t}
+                    if put_back and not changes:
+                        raise _Stop("failed", "the model changed nothing but white space (" + ", ".join(put_back)[:200]
+                                    + "), and that is never written: it cannot be told from damage. Do this edit yourself.", False)
                     issues: list[dict] = []
                     extra: list[tuple[str, str]] = []
                     if changes and not pc.critic_enabled:
@@ -448,6 +463,8 @@ class Pipeline:
                     job.model = model
                     result = await self._finish(job, root, job_id, mode, allowed, draft.summary, changes,
                                                 warnings, issues, extra, formats, before)
+                    if put_back:
+                        result["restored"] = put_back    # white space outside the change, put back to the original's
                     job.successful_draft = stat     # only now: a result that was not written saved nothing
                     return result
                 raise _Stop("failed", f"no valid draft after {pc.max_rounds} rounds: " + "; ".join((errors or [])[:3]), False)
@@ -456,6 +473,33 @@ class Pipeline:
             raise _Stop("busy", lb.reason, best_est_wait_s=lb.retry_after_s) from None
         except LeaseRejected as lr:
             raise _Stop("failed", lr.reason, False) from None
+
+    @staticmethod
+    def _only_the_change(files: dict[str, str], originals: dict[str, str | None]
+                         ) -> tuple[dict[str, str], dict[str, int], list[str]]:
+        """What the model returned without the damage of copying a file (keep.py): the files, the number of
+        places put back per file, and what is not certain enough to be written."""
+        out: dict[str, str] = {}
+        counts: dict[str, int] = {}
+        unsure: list[str] = []
+        for raw, text in files.items():
+            try:
+                p = canonical_path(raw)
+            except PathError:
+                p = raw                          # validate() names it
+            old = originals.get(p)
+            try:
+                text = strip_frame(text)
+                if old:
+                    text, n = keep_only_the_change(p, old, text)
+                    if n:
+                        counts[p] = n
+                elif text.strip():
+                    text = text.rstrip("\n") + "\n"
+            except Unsure as e:
+                unsure.append(str(e) if str(e).startswith(p) else f"{p}: {e}")
+            out[raw] = text
+        return out, counts, unsure
 
     @staticmethod
     def _check_lease(lease: LeaseHandle) -> None:

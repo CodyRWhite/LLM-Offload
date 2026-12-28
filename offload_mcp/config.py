@@ -89,6 +89,10 @@ class GatewayCfg(BaseModel):
 class RouterCfg(BaseModel):
     max_agent_slots: int = 4           # concurrent gateway calls per offload-mcp process
     max_wait_s: float = 120.0          # default for offload_edit(max_wait_s=...)
+    # Files come back whole, so a large one takes longer: from this many bytes of targets on, the limit is
+    # max_wait_large_s if that is more (0: never). A max_wait_s in the call always wins.
+    max_wait_large_s: float = 300.0
+    large_bytes: int = 10 * 1024
     queue_wait_s: float = 0.0          # >0: poll for a free slot this long before returning busy
     poll_interval_s: float = 2.0
     cooldown_s: float = 30.0           # after a 429/503/connection error, new jobs return busy at once

@@ -158,6 +158,7 @@ class TextFormat:
     bom: bool = False
     eol: str = "\n"            # "\n" or "\r\n" (the more common one; ties go to "\n")
     final_newline: bool = True
+    mixed: bool = False        # both kinds of line end: they could not be put back line by line
 
 
 def decode_text(data: bytes, rel: str) -> tuple[str, TextFormat]:
@@ -174,7 +175,7 @@ def decode_text(data: bytes, rel: str) -> tuple[str, TextFormat]:
     eol = "\r\n" if crlf > lf else "\n"
     text = text.replace("\r\n", "\n")
     final = text.endswith("\n") or not text
-    return text, TextFormat(bom, eol, final)
+    return text, TextFormat(bom, eol, final, bool(crlf and lf))
 
 
 def conform_final_newline(text: str, fmt: TextFormat) -> str:
