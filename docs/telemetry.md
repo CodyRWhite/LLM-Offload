@@ -32,6 +32,29 @@ Every job writes one JSON record to each sink, also a `busy` or `failed` one, an
 - `local_cache` is always `null`, because the gateway does not report hits of the KV cache. Local tokens cost nothing, so
   this does not change the savings.
 
+One record in full:
+
+```json
+{
+  "schema": 2, "job_id": "...", "ts": "...", "task": "docs",
+  "route": "local", "fallback_model": "sonnet", "effort": "sonnet",
+  "node": "medium-host", "nodes": ["medium-host"], "model": "medium",
+  "litellm_call_ids": ["..."],
+  "local": {"in": 0, "out": 0, "calls": 0, "rounds": 0, "secs": 0.0, "tps": 0.0,
+            "by_stage": {"draft": {"in": 0, "out": 0}, "critic": {"in": 0, "out": 0}}},
+  "call_log": [{"stage": "draft", "round": 1, "model": "...", "node": "medium-host", "model_id": "...",
+                "duration_ms": 0, "call_id": "...", "in": 0, "out": 0}],
+  "local_cache": {"read": null, "write": null},
+  "counterfactual": {"model": "sonnet", "in": 0, "out": 0, "cache_read": 0, "cache_write": 0, "est_cost_usd": null},
+  "cloud_overhead": {"in_est": 0, "out_est": 0, "est_cost_usd": null},
+  "est_savings_usd": null, "est_savings_tokens": 0,
+  "flags": 0, "files": 0, "critic": "ran", "budget": null,
+  "project": null, "session": null
+}
+```
+
+Optional keys can be added without a new `schema` number, so ignore keys that you don't know.
+
 ## How savings are estimated
 
 The *counterfactual* estimates what a cloud subagent on the job's `fallback_model` would have spent on the **first
@@ -61,7 +84,25 @@ nightly job, from these records plus LiteLLM's spend logs, joined on `job_id`. E
 
 On a subscription plan the real currency is usage limits; dollars are only a proxy.
 
+## Work out the real savings
+
+To calculate them yourself, note the outcome of each job on the side of the orchestrator, with its `job_id` and the cloud
+tokens spent on it. LiteLLM's spend logs are the source for local tokens, these records for rounds, flags and the
+counterfactual. Price the avoided work at the rates of the job's `fallback_model`, and the overhead at those of the
+orchestrator's own model:
+
+| Outcome | Net saving |
+|---|---|
+| `done` | avoided cost - overhead |
+| `busy` or `failed`, done in the cloud | -overhead: you paid the cloud anyway, plus the attempt |
+| `done`, then redone in the cloud | -(overhead + the cost of doing it again) |
+
+Leave local models without a price in LiteLLM, so that the savings come from one place only. If a price or a token count is
+missing, report that job without dollars instead of guessing.
+
 ## Is it worth it?
 
 Track the redo rate: the jobs that were `done` locally and then had to be redone in the cloud. If it is high for a kind of
-task, that task saves nothing. Take it out of `models.draft`.
+task, that task saves nothing. Take it out of `models.draft`. As a rule of thumb, look closer when more than about 25 % of a
+kind of task is redone, or when it saves nothing over a week. If more than half of a day's jobs were `busy` or `failed`, the
+servers may be too small for the load.

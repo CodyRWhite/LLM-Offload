@@ -92,7 +92,7 @@ An optional [limit for all sessions](model-servers.md#one-limit-for-all-sessions
 | `allow_ignored_context` | `false` | Allow git-ignored files as context. As targets they are always refused |
 | `flag_patterns` | see the example file | Regular expressions that are always flagged for review |
 | `max_flagged`, `max_summary_chars` | 30, 300 | Limits for the answer |
-| `allowlisted_commands`, `help_timeout_s` | empty, 5 | Only these commands get `<cmd> --help` run to check options in the text, with this time limit |
+| `allowlisted_commands`, `help_timeout_s` | empty, 5 | Only these commands get `<cmd> --help` run to check options in the text, with this time limit. List only commands whose top-level `--help` shows all their options |
 
 ## telemetry
 

@@ -23,6 +23,8 @@ The router decides at once whether the job can run, and where. A job is `busy` i
 
 Groups whose context window or file limit is too small for the job are skipped. The task's first fitting group is tried.
 On a 429, a 503 or another 5xx from it, the next one is tried. If all are busy, the cooldown starts and the job is `busy`.
+When the gateway itself cannot be reached, the job is `busy` if it has made no call yet, and otherwise `failed` and
+retryable. Both start the cooldown.
 
 **Learning speeds.** The wait is estimated for the reply this job should give, about the size of its files.
 
@@ -59,7 +61,8 @@ back to the draft with the issues attached. The others become flags. If the crit
 
 ## 5. Retry
 
-Up to `max_rounds` drafts (default 3). After that the job is `failed` and nothing is written.
+Up to `max_rounds` drafts (default 3). Each round starts again at the first group that can take the job, also when that
+group wrote the bad draft: moving on to the next group is for failed calls, not for bad drafts. After the last round the job is `failed` and nothing is written.
 
 ## 6. Flag
 

@@ -107,6 +107,13 @@ The server speaks stdio. `--transport streamable-http` starts it over HTTP inste
    for every model, so check the first drafts carefully.
 4. Add the [text for your `CLAUDE.md`](usage.md#text-for-your-claudemd), so that sessions know when to use it.
 
+Before you rely on it, also check these on a scratch repository:
+
+- Five docs jobs in a row come back `done`, every edited command is flagged, and `git status` shows only the files you meant.
+- Three or more jobs at once go to the groups that fit them, or come back `busy`.
+- A call with `max_wait_s` set to 1 on a slow group comes back `busy`, and your session does the job in the cloud.
+- LiteLLM's spend logs show the calls under `offload@<hostname>`.
+
 If a job is `busy` or `failed`, its `reason` says why. [Troubleshooting](troubleshooting.md) has the common ones.
 
 ## Update or remove

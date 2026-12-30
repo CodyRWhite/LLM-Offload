@@ -25,6 +25,8 @@ documented shapes of LiteLLM and Ollama (`tests/test_realistic.py`). None were r
 - Prompts that are too long on servers other than Ollama. A refusal is recognised by the text of the error, matched by pattern.
 - Qwen3 `<think>` output inside the answer, as the servers really send it.
 - The learned speeds against real ones.
+- Whether the tags and metadata of each call land in LiteLLM's spend logs, and whether `/health/liveliness`, which
+  `offload_status` asks, answers without a key.
 - The lease client against a real service. Only a fake one exists.
 - The `streamable-http` transport.
 

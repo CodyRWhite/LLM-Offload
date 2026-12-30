@@ -25,6 +25,3 @@ All documents of llm-offload, and what each one is for. New here? Read [Install]
 |---|---|
 | [Contributing](../CONTRIBUTING.md) | Tests, branches, pull requests and releases |
 | [Lease service contract](LEASE-API.md) | The HTTP interface of an optional shared limit |
-
-[PLAN.md](PLAN.md) and [HANDOFF.md](HANDOFF.md) are working notes from the time the project was built. They are not
-guides, and parts of them are out of date.

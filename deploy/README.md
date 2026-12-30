@@ -54,6 +54,7 @@ Load `deploy/open-webui.env`, restart Open WebUI, and have a user send one chat 
 ## 5. Check the tracking per user
 
 Open the Logs page of LiteLLM. The row of that chat should show the user's email as the end user, not just the key alias.
+Check this before you rely on it: a LiteLLM issue reported that the forwarded user was missing from the spend logs.
 
 ## 6. Check the way of the agents
 
@@ -74,6 +75,7 @@ Expect the `x-litellm-model-api-base` header with the server that answered, and 
 
 - The Ollama ports: reachable from the gateway host only.
 - The gateway: reachable from Open WebUI and the orchestrator machines.
+- Neither of them: reachable from the internet.
 
 ## 8. Optional: a key-checking proxy
 
