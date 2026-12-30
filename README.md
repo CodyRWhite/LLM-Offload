@@ -5,12 +5,11 @@
 **Let your own GPUs write the docs. Keep the cloud model for planning and review.**
 
 [![CI](https://github.com/CodyRWhite/llm-offload/actions/workflows/ci.yml/badge.svg)](https://github.com/CodyRWhite/llm-offload/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/CodyRWhite/llm-offload)](https://github.com/CodyRWhite/llm-offload/releases)
-[![PyPI](https://img.shields.io/pypi/v/llm-offload-mcp)](https://pypi.org/project/llm-offload-mcp/)
-[![Python](https://img.shields.io/pypi/pyversions/llm-offload-mcp)](https://pypi.org/project/llm-offload-mcp/)
+[![Release](https://img.shields.io/github/v/release/CodyRWhite/llm-offload?include_prereleases)](https://github.com/CodyRWhite/llm-offload/releases)
+[![Python](https://img.shields.io/badge/python-3.10%2B-3776ab?logo=python&logoColor=white)](pyproject.toml)
 [![GHCR](https://img.shields.io/badge/ghcr.io-llm--offload-2ea44f?logo=github)](https://github.com/CodyRWhite/llm-offload/pkgs/container/llm-offload)
 [![License](https://img.shields.io/github/license/CodyRWhite/llm-offload)](LICENSE)
-[![MCP](https://img.shields.io/badge/MCP-server-6f42c1)](https://registry.modelcontextprotocol.io)
+[![MCP](https://img.shields.io/badge/MCP-server-6f42c1)](https://modelcontextprotocol.io)
 [![Sponsors](https://img.shields.io/github/sponsors/CodyRWhite)](https://github.com/sponsors/CodyRWhite)
 
 </div>
@@ -25,7 +24,7 @@
 
 Cloud tokens are expensive, and a lot of what an agent spends them on is routine: rewriting a README after a feature lands, updating docstrings, making a small, well-specified edit. That work does not need a frontier model. It needs a decent local one and someone checking the risky parts.
 
-`llm-offload` is an MCP server (`offload-mcp`) that hands that bounded work to local models you own, for example Qwen models on two or three servers of different sizes, through a [LiteLLM](https://github.com/BerriAI/litellm) proxy. The cloud model only plans the job and reviews the hunks the pipeline flagged. It passes file **paths, not contents**, so the tokens it spends stay small. Package name on PyPI is `llm-offload-mcp`, the import package is `offload_mcp`, and the command is `offload-mcp`.
+`llm-offload` is an MCP server (`offload-mcp`) that hands that bounded work to local models you own, for example Qwen models on two or three servers of different sizes, through a [LiteLLM](https://github.com/BerriAI/litellm) proxy. The cloud model only plans the job and reviews the hunks the pipeline flagged. It passes file **paths, not contents**, so the tokens it spends stay small. The package is called `llm-offload-mcp`, the import package is `offload_mcp`, and the command is `offload-mcp`.
 
 ## Features
 
@@ -59,23 +58,26 @@ Cloud tokens are expensive, and a lot of what an agent spends them on is routine
 
 You need a LiteLLM proxy reachable over the network, serving the model group names from your config, and a virtual key for this host exported as `LITELLM_API_KEY`. See [deploy/README.md](deploy/README.md) to set one up.
 
+The package comes from the [releases of this repository](https://github.com/CodyRWhite/llm-offload/releases). It is **not** on PyPI, so don't install `llm-offload-mcp` by its name alone: a package of that name there would not be this one.
+
 ### pip
 
 ```bash
-pip install llm-offload-mcp          # Python 3.10+
+pip install https://github.com/CodyRWhite/llm-offload/releases/download/v0.1.0/llm_offload_mcp-0.1.0-py3-none-any.whl          # Python 3.10+
 offload-mcp --help
 ```
 
 ### uvx
 
 ```bash
-uvx --from llm-offload-mcp offload-mcp --config /path/to/offload.yaml
+uvx --from https://github.com/CodyRWhite/llm-offload/releases/download/v0.1.0/llm_offload_mcp-0.1.0-py3-none-any.whl \
+  offload-mcp --config /path/to/offload.yaml
 ```
 
 ### Docker
 
 ```bash
-docker pull ghcr.io/codyrwhite/llm-offload:latest     # or a pinned tag, e.g. :v0.1.0
+docker pull ghcr.io/codyrwhite/llm-offload:latest     # or a pinned tag, e.g. :0.1.0
 ```
 
 The image runs `offload-mcp` over stdio and reads `$OFFLOAD_CONFIG` (default `/config/offload.yaml`).
@@ -468,7 +470,7 @@ feature/* | fix/* | docs/* | chore/* | ci/*  →  integration  →  main
 
 ## Releasing
 
-1. On a topic branch, bump the version in `pyproject.toml` and `server.json` (CI fails if they disagree). Merge into `integration`.
+1. On a topic branch, bump the version in `pyproject.toml` and `server.json` (CI fails if they disagree) and in the install commands above. Merge into `integration`.
 2. Tag the `integration` commit and push the tag: `git tag vX.Y.Z && git push origin vX.Y.Z`.
 3. Open a PR from `integration` to `main` and merge it once the checks are green.
 
@@ -476,18 +478,9 @@ The `v*` tag triggers `.github/workflows/release.yml`. It checks that the tag ma
 
 - builds the sdist and wheel,
 - pushes `ghcr.io/codyrwhite/llm-offload` for amd64 and arm64,
-- creates the GitHub Release, marked as a pre-release while the version is 0.x,
-- publishes to **PyPI** (trusted publishing) and the **MCP Registry** (`io.github.codyrwhite/llm-offload`, GitHub OIDC).
+- creates the GitHub Release with both files, marked as a pre-release while the version is 0.x.
 
-The PyPI and MCP Registry steps run only after this one-time setup:
-
-1. On PyPI, add a [pending trusted publisher](https://docs.pypi.org/trusted-publishers/adding-a-publisher/) with project `llm-offload-mcp`, owner `CodyRWhite`, repository `llm-offload`, workflow `release.yml`, and environment `pypi`.
-2. Create the environment and turn the steps on:
-
-   ```bash
-   gh api -X PUT repos/CodyRWhite/llm-offload/environments/pypi
-   gh variable set PYPI_ENABLED --body true --repo CodyRWhite/llm-offload
-   ```
+The workflow also has steps for PyPI and the MCP Registry. They are off and stay off as long as the repository variable `PYPI_ENABLED` is not set: this project is published on GitHub only.
 
 ## Sponsor
 
