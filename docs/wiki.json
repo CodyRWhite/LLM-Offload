@@ -3,6 +3,7 @@
   "tagline": "Small edits on your own GPUs. The cloud model plans and reviews.",
   "introduction": "{name} is an MCP server that hands small, bounded edits to models on your own servers. The cloud model passes file paths and a brief, and reads back only the parts that need a second look.",
   "notice": "**Early software.** Version 0.x, so settings can still change. The package comes from the GitHub releases only. It is not on PyPI.",
+  "mark": "docs/images/logo/mark.svg",
   "banner": "docs/images/wiki/banner.svg",
   "start": [
     {
