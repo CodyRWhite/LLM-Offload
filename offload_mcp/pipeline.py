@@ -268,7 +268,7 @@ class Pipeline:
                         # The model ran out of room (token limit or the context window), often while thinking: the
                         # text is incomplete or empty. Not a cut prompt, not a capacity signal.
                         why = (f"ran out of room (finish_reason length) after {res.completion_tokens} tokens, thinking "
-                               "included; reply discarded (see README: limiting thinking and max_tokens)")
+                               "included; reply discarded (see docs/troubleshooting.md: limiting thinking and output)")
                         log.warning("%s reply from %s discarded: %s", stage, model, why)
                         job.calls.append(self._stat(stage, model, res, job.rounds))
                         ran_out.append(model)

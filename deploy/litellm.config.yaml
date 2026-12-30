@@ -14,13 +14,13 @@
 # (litellm/llms/ollama/chat/transformation.py); the Ollama docs page does not say so: check on your version.
 #
 # offload-mcp's `router.effort` (haiku/sonnet/opus -> groups) is NOT configured here: the groups stay
-# plain names, with no Claude model names as aliases (see README, "Effort routing").
+# plain names, with no Claude model names as aliases (see docs/configuration.md, "Effort routing").
 #
 # Replace the hosts and the Ollama tags with yours (verify tags with `ollama list` on each server).
 # Set each server's context size so that prompt plus a full copy of the file fit, and the same number as
 # `context_tokens` in offload.yaml. Ollama does NOT reject a prompt that is too long: it cuts it silently
 # and answers with HTTP 200 (measured on Ollama 0.40.25). offload-mcp checks size before each call and the
-# usage block after it (README, "Prompts that are too long"). LiteLLM's `enable_pre_call_checks: true`
+# usage block after it (docs/troubleshooting.md, "Prompts that are too long"). LiteLLM's `enable_pre_call_checks: true`
 # in router_settings can refuse too-long prompts too, but only for a deployment whose
 # `model_info: {max_input_tokens: ...}` is set, and it counts with LiteLLM's default tokenizer and leaves out
 # the answer: an extra, not a replacement.
@@ -31,7 +31,7 @@
 # `shift: false` crashed the whole Ollama server (seen twice on a live server; text-only requests were fine).
 # Without it, Ollama may drop the older half of the context while a long answer is written, with HTTP 200 and
 # no notice; offload-mcp then discards the reply because prompt plus completion tokens reached `context_tokens`
-# (README). A chat UI on the same gateway has no such check, so there
+# (docs/troubleshooting.md). A chat UI on the same gateway has no such check, so there
 # the model can lose track of the earlier conversation unnoticed.
 # Keep `api_base` addresses stable: if a server's address changes, it looks offline.
 #

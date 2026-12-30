@@ -52,7 +52,7 @@ jobs:
   pypi:
     name: publish to PyPI
     needs: dist
-    # One-time setup (see README > Releasing), then set repo variable PYPI_ENABLED=true
+    # One-time setup (see CONTRIBUTING.md, Releasing), then set repo variable PYPI_ENABLED=true
     if: vars.PYPI_ENABLED == 'true'
     runs-on: ubuntu-latest
     environment:
