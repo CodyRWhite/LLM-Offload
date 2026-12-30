@@ -136,6 +136,7 @@ Everything lives in one YAML file; relative paths resolve against the file's dir
 | `groups` | `<name>.context_tokens`, `max_file_bytes`, `concurrency`, `tps`, `extra_body` | Size and limits of each model group (one per server class). All optional; groups you leave out have no limits, as in older configs, but then a too-long prompt cannot be checked (see [Prompts that are too long](#prompts-that-are-too-long)). `extra_body` is merged over `gateway.extra_body` for that group's calls |
 | `router` | `max_agent_slots` | Concurrent gateway calls per offload-mcp process; the rest is headroom for humans |
 | `router` | `max_wait_s`, `queue_wait_s` | Busy threshold, and how long to poll for a free slot |
+| `router` | `max_wait_large_s`, `large_bytes` | The wait limit for jobs whose targets hold more than `large_bytes` (10240): 300 s, if that is more than `max_wait_s`. `max_wait_s` in the call wins |
 | `router` | `cooldown_s` | After a 429/503 or connection error, new jobs return `busy` immediately for this long |
 | `router` | `expected_tokens`, `default_tps` | Inputs to the wait estimate; `default_tps` (or `groups.<name>.tps`) seeds tokens/sec. With no seed a group starts usable and its speed is learned |
 | `router` | `min_sample_tokens`, `relearn_after_s` | Shortest reply that counts as a speed measurement, and when a learned speed that keeps a group out is forgotten |
@@ -313,6 +314,28 @@ Apply `deploy/ollama.env` (or the systemd override `deploy/ollama-override.conf`
 
 Model tags are config, not code.
 
+### Free memory: one PC per group
+
+For desktop PCs that also play games or encode video. With `memory` set, the PC of a group is asked for its free memory right before each call, and only a PC with room gets it:
+
+```yaml
+groups:
+  medium:
+    context_tokens: 16384
+    concurrency: 1
+    memory:
+      url: "http://192.0.2.10:8765/"     # a small server on that PC, not the model server
+      min_available_mb: 16500            # to load the model
+      min_available_loaded_mb: 3500      # while it is loaded already
+      min_swap_free_mb: 0
+      required: true                     # no answer: do not use this group
+```
+
+- The answer is `{"mem_available_mb": N, "swap_free_mb": N, "swap_total_mb": N}`, and `"model_loaded": 1` or `0` if the PC knows it. The ClaudeBox `claudebox-offload` plugin ships such a server.
+- The groups keep the order of `models.*` or `router.effort`. The first one with room gets the job; a 429 or 5xx from the gateway means that its PC is not free, and the next one is tried. The later rounds and the review stay with the PC that has the model loaded.
+- A PC that is off costs 2 seconds, once per job. When none is free, the job is `busy` with "no model PC is free" and what each one said.
+- `OFFLOAD_GROUP_MEMORY` (JSON, `{"medium": {"url": ..., "min_available_mb": ...}}`) sets the same for whoever starts the process; it wins over the file.
+
 ### Shared limit across sessions (optional)
 
 `max_agent_slots` counts per process, and every Claude session starts its own process. To enforce one total across sessions, run a lease service that follows [docs/LEASE-API.md](docs/LEASE-API.md) and set `lease.url`. A job then asks for a lease before its first model call and releases it afterwards. If the service says there is no capacity the job returns `busy`; if it cannot be reached the job runs under a local limit of one slot per process and the result is marked `unbudgeted` (or returns `busy`, with `lease.required`). A rejected token (401, 403) fails the job, so revoking a token stops that machine. The lease is renewed while the job runs, given back when it ends or is cancelled, and when the service names a group the job uses only that one. Critic calls are not covered by the lease. A gateway-side limit (a parallel-request limit per virtual key and per deployment in LiteLLM) works without this client.
@@ -366,7 +389,19 @@ First live test (a small thinking model behind LiteLLM and Ollama): the gateway 
 - **Chatter before the first FILE block** ("Understood, here is the file:") is ignored when the blocks are complete and valid. Text between blocks or after the last one is still rejected, because it can be the rest of a block that an `<<<END>>>` line inside the file closed early. The retry feedback says that only FILE blocks and one SUMMARY line may be sent.
 - **HTTP 408** (a server too slow): tried on the next group; `failed` and retryable when none is left; no cooldown. 401 and 403 stop the job.
 - **Mixed failures** (one group busy, another out of room, another erroring) give one reason that names every group and what happened to it. Only a 429/503 starts a cooldown.
-- **Dropped blank lines at the end of a file**: when a draft ends with fewer newlines than the original, the original's trailing newlines are put back (a model tends to drop them and the diff then shows a change nobody asked for). A draft with more newlines is left alone.
+- **Damage outside the change**: see the next section.
+
+## Only the change is kept
+
+A model returns whole files, and copying is where it does damage: non-breaking spaces become ordinary ones, a blank line appears at the end, untouched lines are wrapped anew, the line that frames the file in the prompt (`=== END TARGET FILE ===`) ends up in it. Before a draft is validated, reviewed or written, `offload_mcp/keep.py` compares it with the original:
+
+- Every difference that is only white space, special spaces, line wrapping or the end of the file is put back to the original, outside the lines whose words changed. In a changed line, special spaces are put back too; ordinary ones, columns that moved with the edit and the wrapping of the changed paragraph stay as the model wrote them.
+- Indentation stays when a run of lines moved right beside a change (a block put inside an `if`). Elsewhere it is put back.
+- Line ends (LF or CRLF), the byte order mark and a missing final line break stay as they were. A file with both kinds of line end is refused before any call.
+- The framing lines are removed from the start and the end of the answer. One in the middle, or a file that has such lines itself, is refused.
+- **What is not certain is not written.** Words put in exactly where a non-breaking space was, a lone change of indentation in Python or YAML, tabs swapped for spaces around the edit, or a file indented anew: the reason goes back to the model for the next round, and the job fails with it if that does not help. An answer that changed nothing but white space fails at once, so white-space-only edits cannot be offloaded.
+
+`restored` in the result says how many places were put back per file.
 
 **Limiting thinking and output.** There is no default `max_tokens`: a limit such as 4096 would break larger files, and the right value depends on the file sizes and on the model. Set one per group when a model thinks too long: `groups.<name>.extra_body: {max_tokens: 8192}`. Thinking counts towards `max_tokens`, so give it room for the thinking plus the whole file. A run that hits the limit ends with `finish_reason: "length"` and is handled as above. Some servers can switch thinking off with a request field (look up the field for your server and model, for example a `think` flag for Ollama models); that is also a per-group `extra_body`. `groups.<name>.extra_body: {think: false}` worked through LiteLLM's `ollama_chat/` (the reply's `reasoning_content` stayed empty) and made drafts 2 to 5 times faster with the thinking model tested, with no worse drafts in a small sample (9 jobs; not a proof). Switching it off has a price: **a quiet critic is no evidence.** With thinking off, the critic found nothing, also on a documentation edit that had lost a sentence; with thinking on it flagged that edit. So read the whole diff of prose edits. A critic group with thinking on (a second group name for the same server) is an option; not tested. With thinking on, plan for a few hundred tokens of thinking even for a tiny edit and for an empty critic answer, and keep `router.context_reserve_tokens` at 1500 or more.
 
@@ -388,7 +423,7 @@ Early software (v0.1).
 - The one-job-per-file rule holds inside one process. Two sessions that finish at the same moment are caught by the comparison before writing, except within the last few milliseconds.
 - A request that is cancelled in the instant the files are being written still leaves the edit in the working tree.
 - Size routing uses a character-count estimate of tokens (`chars_per_token`, with a higher count for punctuation and non-ASCII text), not a tokenizer; it can come out slightly low for numeric data. The check for a cut prompt is only as good as the usage block of the server; see [Prompts that are too long](#prompts-that-are-too-long).
-- **Free memory on a model server is not checked.** Loading a model on a desktop PC can need far more system memory for a moment than while it runs, and offload-mcp does not look at a server's free memory. Known gap: keep other heavy work off a server while a model loads, or load models ahead of time.
+- **Free memory on a model server is only checked with `groups.<name>.memory`** (see [Free memory](#free-memory-one-pc-per-group)). Without it, keep other heavy work off a server while a model loads, or load models ahead of time.
 - Prompts have not been tuned on real Qwen output. Check the first drafts carefully.
 - The `streamable-http` transport has not been exercised.
 - The `--help` flag check is off until you allow-list commands.

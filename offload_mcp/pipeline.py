@@ -18,7 +18,9 @@ from .backend import (BackendError, BusyError, CallMeta, ChatResult, ContextTooL
                       GatewayDownError, JobFailedError)
 from .config import Config
 from .flags import compute_flags, file_patch
+from .keep import Unsure, has_frame_lines, keep_only_the_change, strip_frame
 from .lease import LeaseBusy, LeaseClient, LeaseHandle, LeaseRejected
+from .memory import no_room
 from .parse import has_markers, parse_draft, parse_issues
 from .paths import PathError, canonical_path
 from .prompts import build_critic_messages, build_draft_messages, issues_to_errors
@@ -53,6 +55,10 @@ class _Job:
     critic_note: str = ""
     budget: str | None = None     # leased | lost | unbudgeted | None (no lease service configured)
     lease: LeaseHandle | None = None
+    # Only with memory checks: groups that turned out not to be free during this job, and why. They are not
+    # tried again, so a PC that is off or busy costs its delay once; and `last`, whose model is loaded now.
+    out: dict[str, str] = field(default_factory=dict)
+    last: str | None = None
 
     @property
     def node(self) -> str | None:
@@ -80,9 +86,11 @@ def default_job_id(task: str) -> str:
 
 class Pipeline:
     def __init__(self, cfg: Config, backend: GatewayBackend, router: Router, telemetry: Telemetry,
-                 leases: LeaseClient | None = None) -> None:
+                 leases: LeaseClient | None = None, memory_transport: Any = None) -> None:
         self.cfg, self.backend, self.router, self.telemetry = cfg, backend, router, telemetry
         self.leases = leases or LeaseClient(cfg.lease)
+        self.memory = {name: g.memory for name, g in cfg.groups.items() if g.memory}
+        self._memory_transport = memory_transport
         self._targets: set[str] = set()    # files that a running job of this process may write
         no_ctx = cfg.groups_without_context()
         if no_ctx:    # once per process, at start
@@ -144,7 +152,8 @@ class Pipeline:
     def _stopped(self, job: _Job, job_id: str, s: _Stop) -> dict[str, Any]:
         res: dict[str, Any] = {
             "status": s.status, "job_id": job_id, "route": s.status, "fallback_model": job.fallback_model,
-            "node": None, "model": None,
+            # the last group that worked on it: a record of what became of the jobs on each server needs that
+            "node": job.calls[-1].node if job.calls else None, "model": job.calls[-1].model if job.calls else None,
             "summary": "", "diffstat": None, "flagged": [], "patch_path": None,
             "rounds": job.rounds, "reason": s.reason[:400],
         }
@@ -160,6 +169,21 @@ class Pipeline:
         if not job.calls:
             return _Stop("busy", reason, best_est_wait_s=best)
         return _Stop("failed", f"local capacity lost: {reason}", True)
+
+    async def _with_room(self, job: _Job, models: list[str]) -> list[str]:
+        """Those of `models` whose PC has room now, in the same order, but first the one that this job used
+        last (its model is loaded). Without memory settings: `models` as it is."""
+        if not self.memory:
+            return models
+        ask = {m: self.memory[m] for m in models if m in self.memory and m not in job.out}
+        job.out |= await no_room(ask, self._memory_transport)
+        free = [m for m in models if m not in job.out]
+        if not free:
+            raise self._none_free(job, models)
+        return sorted(free, key=lambda m: m != job.last)
+
+    def _none_free(self, job: _Job, models: list[str]) -> _Stop:
+        return self._unavailable(job, "no model PC is free: " + "; ".join(f"{m}: {job.out[m]}" for m in models if m in job.out))
 
     def _fit(self, models: list[str], messages: list[dict[str, str]], out_tokens: float,
              file_bytes: int, job: _Job | None = None, draft: bool = False) -> list[str]:
@@ -190,7 +214,7 @@ class Pipeline:
         about the others and starts no cooldown."""
         meta = CallMeta(job.job_id, job.task, stage, job.rounds, job.fallback_model,
                         job.effort if stage == "draft" else None)
-        models = self._fit(models, messages, out_tokens, file_bytes, job, stage == "draft")
+        models = await self._with_room(job, self._fit(models, messages, out_tokens, file_bytes, job, stage == "draft"))
         try:
             async with self.router.acquire(kind, models, max_wait_s, out_tokens=out_tokens) as slot:
                 busy: list[str] = []
@@ -263,11 +287,18 @@ class Pipeline:
                     if ct is None:     # no usage block: estimate from the text, only to learn the speed
                         ct = max(1, int(len(res.text) / self.cfg.router.chars_per_token))
                     self.router.record_result(model, ct, res.duration_ms, res.wall_s, kind)
+                    job.last = model
+                    if self.memory:
+                        job.out |= {m: w for m, w in what.items() if m in busy or m in broken}
                     return model, res
                 named = "; ".join(f"{m}: {w}" for m, w in what.items())[:600]
+                if self.memory:       # one PC per group: an error of the server means that the PC is not free either
+                    job.out |= {m: w for m, w in what.items() if m in busy or m in broken}
+                if busy and not bound:
+                    self.router.cooldown(retry_after)     # only a 429/503 is a capacity signal
+                if self.memory and set(what) == {*busy, *broken}:
+                    raise self._none_free(job, [*job.out])
                 if busy:
-                    if not bound:
-                        self.router.cooldown(retry_after)     # only a 429/503 is a capacity signal
                     others = "; ".join(f"{m}: {w}" for m, w in what.items() if m not in busy)
                     raise self._unavailable(job, "gateway busy (429/503) for " + ", ".join(busy)
                                             + (f"; also {others}"[:500] if others else ""))
@@ -379,9 +410,19 @@ class Pipeline:
         if marked:
             raise _Stop("failed", "the file contains the markers (<<<FILE ...>>>, <<<END>>>) that separate files in a model's "
                         "answer, so it cannot be edited here; use a cloud subagent: " + ", ".join(marked[:5]), False)
+        framed = [p for p, t in originals.items() if t and has_frame_lines(t)]
+        if framed:
+            raise _Stop("failed", "the file has lines like those that frame a file in the prompt (=== ... TARGET FILE ... ===), "
+                        "so they could not be told apart in the answer; use a cloud subagent: " + ", ".join(framed[:5]), False)
+        mixed = [p for p, f in formats.items() if f.mixed]
+        if mixed:
+            raise _Stop("failed", "the file has both kinds of line end (LF and CRLF), so unchanged lines could not be kept as "
+                        "they are; use a cloud subagent: " + ", ".join(mixed[:5]), False)
         file_bytes = max((len(t.encode("utf-8")) for t in [*(o for o in originals.values() if o), *context.values()]),
                          default=0)
         rc = self.cfg.router
+        if max_wait_s is None and sum(len(o.encode("utf-8")) for o in originals.values() if o) > rc.large_bytes:
+            max_wait_s = max(rc.max_wait_s, rc.max_wait_large_s)
         target_tokens = sum(estimate_tokens(o, rc) for o in originals.values() if o)
 
         est_tokens = int(sum(estimate_tokens(t, rc) for t in [brief, *context.values(), *(o for o in originals.values() if o)])
@@ -389,6 +430,8 @@ class Pipeline:
         # Ask only for groups that can take the job: the service may reserve a slot on any of them.
         first = build_draft_messages(task=task, brief=brief, allowed_paths=allowed, context=context, targets=originals)
         draft_models = self._fit(draft_models, first, target_tokens * 1.15, file_bytes, job, True)
+        if self.leases.enabled:      # no slot on a PC that has no room
+            draft_models = await self._with_room(job, draft_models)
         groups = self.router.ready(task, draft_models, max_wait_s, target_tokens * 1.15) or draft_models
         try:
             async with self.leases.hold(job_id=job_id, task=task, groups=groups, est_tokens=est_tokens,
@@ -409,7 +452,8 @@ class Pipeline:
                     stat = self._stat("draft", model, res, rnd)
                     job.calls.append(stat)
                     draft = parse_draft(res.text)
-                    errs = list(draft.errors)
+                    draft.files, put_back, unsure = await asyncio.to_thread(self._only_the_change, draft.files, originals)
+                    errs = [*draft.errors, *unsure]
                     files: dict[str, str] = {}
                     warnings = []
                     if draft.files:
@@ -425,6 +469,9 @@ class Pipeline:
                         log.info("job %s round %d rejected: %s", job_id, rnd, errs[:3])
                         continue
                     changes = {p: (originals[p], t) for p, t in files.items() if originals[p] != t}
+                    if put_back and not changes:
+                        raise _Stop("failed", "the model changed nothing but white space (" + ", ".join(put_back)[:200]
+                                    + "), and that is never written: it cannot be told from damage. Do this edit yourself.", False)
                     issues: list[dict] = []
                     extra: list[tuple[str, str]] = []
                     if changes and not pc.critic_enabled:
@@ -448,6 +495,8 @@ class Pipeline:
                     job.model = model
                     result = await self._finish(job, root, job_id, mode, allowed, draft.summary, changes,
                                                 warnings, issues, extra, formats, before)
+                    if put_back:
+                        result["restored"] = put_back    # white space outside the change, put back to the original's
                     job.successful_draft = stat     # only now: a result that was not written saved nothing
                     return result
                 raise _Stop("failed", f"no valid draft after {pc.max_rounds} rounds: " + "; ".join((errors or [])[:3]), False)
@@ -456,6 +505,33 @@ class Pipeline:
             raise _Stop("busy", lb.reason, best_est_wait_s=lb.retry_after_s) from None
         except LeaseRejected as lr:
             raise _Stop("failed", lr.reason, False) from None
+
+    @staticmethod
+    def _only_the_change(files: dict[str, str], originals: dict[str, str | None]
+                         ) -> tuple[dict[str, str], dict[str, int], list[str]]:
+        """What the model returned without the damage of copying a file (keep.py): the files, the number of
+        places put back per file, and what is not certain enough to be written."""
+        out: dict[str, str] = {}
+        counts: dict[str, int] = {}
+        unsure: list[str] = []
+        for raw, text in files.items():
+            try:
+                p = canonical_path(raw)
+            except PathError:
+                p = raw                          # validate() names it
+            old = originals.get(p)
+            try:
+                text = strip_frame(text)
+                if old:
+                    text, n = keep_only_the_change(p, old, text)
+                    if n:
+                        counts[p] = n
+                elif text.strip():
+                    text = text.rstrip("\n") + "\n"
+            except Unsure as e:
+                unsure.append(str(e) if str(e).startswith(p) else f"{p}: {e}")
+            out[raw] = text
+        return out, counts, unsure
 
     @staticmethod
     def _check_lease(lease: LeaseHandle) -> None:
