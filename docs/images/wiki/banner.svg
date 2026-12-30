@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 360" role="img" width="960" height="360" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif"><title>llm-offload: Small edits on your own GPUs. The cloud model plans and reviews.</title>
+<clipPath id="panel"><rect width="960" height="360" rx="20"/></clipPath>
+<g clip-path="url(#panel)"><rect width="960" height="360" fill="#1B242F"/><g fill="none" stroke="#374C78" stroke-width="3" stroke-linecap="round"><path d="M-10 40L70 86"/><path d="M70 86L44 178"/><path d="M70 86L150 30"/><path d="M990 326L890 280"/><path d="M890 280L916 188"/><path d="M890 280L810 334"/></g><g fill="#374C78"><circle cx="-10" cy="40" r="9"/><circle cx="70" cy="86" r="9"/><circle cx="44" cy="178" r="9"/><circle cx="150" cy="30" r="9"/><circle cx="990" cy="326" r="9"/><circle cx="890" cy="280" r="9"/><circle cx="916" cy="188" r="9"/><circle cx="810" cy="334" r="9"/></g><rect y="352" width="960" height="8" fill="#2F519A"/></g>
+<text x="480" y="182" font-size="96" font-weight="700" fill="#F1EDED" text-anchor="middle">llm-<tspan fill="#6A8CDF">offload</tspan></text>
+<text x="480" y="242" font-size="24" fill="#B5B1B3" text-anchor="middle">Small edits on your own GPUs. The cloud model plans and reviews.</text>
+</svg>

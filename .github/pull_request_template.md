@@ -6,7 +6,7 @@
 
 - [ ] `python -m pytest -q` passes locally
 - [ ] Tested against a real Ollama node (if router, backend or pipeline changed)
-- [ ] Docs updated (README / docs/PLAN.md) if behaviour or config changed
+- [ ] Docs updated (README, docs/) if behaviour or config changed
 
 ## Release
 

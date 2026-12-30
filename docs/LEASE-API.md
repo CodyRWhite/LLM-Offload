@@ -1,13 +1,30 @@
 # Lease service contract
 
-An optional service that gives every `offload-mcp` process (every session, every host) one shared
-limit on how many jobs run at once. `router.max_agent_slots` only counts inside one process; with
+For developers who want one limit for all sessions: the HTTP interface of an optional service that tells every
+`offload-mcp` process, on every host, whether a job may run now. How to use such a service is in
+[One limit for all sessions](model-servers.md#one-limit-for-all-sessions).
+
+Why it is needed: `router.max_agent_slots` only counts inside one process. With
 30 sessions it cannot stop 30 jobs reaching the servers.
 
 `offload-mcp` is the client. It does not ship a service. Any HTTP service that follows this page
-works. The client is `offload_mcp/lease.py`, and `tests/fakes.py` has a fake service that the tests use.
+works. The client is [`offload_mcp/lease.py`](../offload_mcp/lease.py), and
+[`tests/fakes.py`](../tests/fakes.py) has a fake service that the tests use. The client has not been tried against a real
+service yet.
 
-## Client behaviour
+## What the client does
+
+The short version:
+
+| The service | The job |
+|---|---|
+| grants a lease | runs, on the granted group |
+| has no capacity (`429`, `409`) | is `busy` |
+| rejects the token (`401`, `403`) | fails |
+| cannot be used | runs under a local limit, marked `unbudgeted`, or is `busy` with `lease.required` |
+| loses the lease later | goes on, marked `lease_lost` |
+
+In detail:
 
 1. After the files are read and the model groups that fit the job are chosen, and before the first
    model call, the job asks for a lease. One lease per job, not per model call. It covers the draft
@@ -56,7 +73,7 @@ Request, JSON:
   "ttl_s": 600,
   "project": "my-project",
   "session": "session-name",
-  "client": "offload-mcp/0.1.0"
+  "client": "offload-mcp/0.1.1"
 }
 ```
 
@@ -101,6 +118,6 @@ Not part of the contract, left to the service: the total, a per-group total, one
 session (fairness), and choosing `group`. Leases must expire after `ttl_s` so a crashed client cannot
 hold capacity forever.
 
-## Not covered yet
+## Not in the contract
 
-Any payload with prompts or file contents: the service only ever sees names and counts.
+There is no payload with prompts or file contents. The service only ever sees names and counts.
