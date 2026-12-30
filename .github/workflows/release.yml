@@ -38,24 +38,21 @@ jobs:
     needs: guard
     uses: ./.github/workflows/ci.yml
 
+  # The dist that ci built and tested (artifact "dist") is the one released.
   dist:
     needs: ci
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-      - run: pip install build && python -m build
-      - uses: actions/upload-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
           name: dist
           path: dist/
+      - run: ls -l dist/
 
   pypi:
     name: publish to PyPI
     needs: dist
-    # One-time setup (see README > Releasing), then set repo variable PYPI_ENABLED=true
+    # One-time setup (see CONTRIBUTING.md, Releasing), then set repo variable PYPI_ENABLED=true
     if: vars.PYPI_ENABLED == 'true'
     runs-on: ubuntu-latest
     environment:
@@ -94,7 +91,7 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=raw,value=latest
-      # amd64 for workstations, arm64 for DGX Spark / Apple silicon hosts
+      # amd64 for workstations, arm64 for ARM servers / Apple silicon hosts
       - uses: docker/build-push-action@v6
         with:
           context: .

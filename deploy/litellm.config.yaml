@@ -1,44 +1,76 @@
-# LiteLLM gateway for Open WebUI (humans) and offload-mcp (agents). Runs on a VM off the DGX boxes.
+# LiteLLM gateway for Open WebUI (humans) and offload-mcp (agents). Run it on a host that is not one
+# of the model servers, so it does not compete with them for CPU and memory.
 # Start: litellm --config deploy/litellm.config.yaml, with LITELLM_MASTER_KEY and DATABASE_URL in the
 # environment (see deploy/README.md).
-# Three models x three nodes; requests for a model_name spread across its nodes.
-# Verify tags with `ollama list` on the nodes.
 #
-# Cost: local models have no price, so LiteLLM's dashboard shows $0 for them. Give a local model an
-# input_cost_per_token / output_cost_per_token equal to a cloud model's price ONLY if you want the dashboard
-# to show "cloud cost avoided"; otherwise leave them unset ($0). Example (add under litellm_params):
-#   input_cost_per_token: <cloud price per token>
-#   output_cost_per_token: <cloud price per token>
+# Example pool of three servers of DIFFERENT sizes, one model group per server class. Different sizes
+# get different groups (not one shared group), so a slow small server does not receive as many jobs as
+# a fast large one. offload-mcp picks a group by job size (see `groups:` in config/offload.example.yaml);
+# LiteLLM only picks the server inside a group. If you own several servers of the same size, list them
+# all under one model_name and keep `routing_strategy: least-busy`.
+#
+# A server behind a key-checking proxy: add `api_key: os.environ/SOME_ENV_VAR` to its litellm_params.
+# LiteLLM's current source sends it to Ollama as `Authorization: Bearer <key>` for ollama_chat/ models
+# (litellm/llms/ollama/chat/transformation.py); the Ollama docs page does not say so: check on your version.
+#
+# offload-mcp's `router.effort` (haiku/sonnet/opus -> groups) is NOT configured here: the groups stay
+# plain names, with no Claude model names as aliases (see docs/configuration.md, "Effort routing").
+#
+# Replace the hosts and the Ollama tags with yours (verify tags with `ollama list` on each server).
+# Set each server's context size so that prompt plus a full copy of the file fit, and the same number as
+# `context_tokens` in offload.yaml. Ollama does NOT reject a prompt that is too long: it cuts it silently
+# and answers with HTTP 200 (measured on Ollama 0.40.25). offload-mcp checks size before each call and the
+# usage block after it (docs/troubleshooting.md, "Prompts that are too long"). LiteLLM's `enable_pre_call_checks: true`
+# in router_settings can refuse too-long prompts too, but only for a deployment whose
+# `model_info: {max_input_tokens: ...}` is set, and it counts with LiteLLM's default tokenizer and leaves out
+# the answer: an extra, not a replacement.
+# `extra_body: {truncate: false}` makes Ollama refuse with HTTP 400 instead of cutting, for every
+# client of this gateway (seen with ollama_chat/ and Ollama 0.40.25: check on your version).
+# A text-only model answers a request that carries an image with HTTP 400 when `truncate` is false.
+# Use `truncate: false` on its own. Do NOT add `shift: false` for now: on Ollama 0.40.25 a request that carries an image together with
+# `shift: false` crashed the whole Ollama server (seen twice on a live server; text-only requests were fine).
+# Without it, Ollama may drop the older half of the context while a long answer is written, with HTTP 200 and
+# no notice; offload-mcp then discards the reply because prompt plus completion tokens reached `context_tokens`
+# (docs/troubleshooting.md). A chat UI on the same gateway has no such check, so there
+# the model can lose track of the earlier conversation unnoticed.
+# Keep `api_base` addresses stable: if a server's address changes, it looks offline.
+#
+# Cost: local models are deliberately left unpriced ($0). Savings are calculated by the
+# orchestrator's nightly job at each job's fallback_model rates; don't set per-token costs here.
 model_list:
-  # qwen3-coder-next
-  - model_name: qwen3-coder-next
-    litellm_params: {model: ollama_chat/qwen3-coder-next, api_base: "http://dgx1:11434"}
-  - model_name: qwen3-coder-next
-    litellm_params: {model: ollama_chat/qwen3-coder-next, api_base: "http://dgx2:11434"}
-  - model_name: qwen3-coder-next
-    litellm_params: {model: ollama_chat/qwen3-coder-next, api_base: "http://dgx3:11434"}
-  # qwen3-coder:30b
-  - model_name: qwen3-coder:30b
-    litellm_params: {model: "ollama_chat/qwen3-coder:30b", api_base: "http://dgx1:11434"}
-  - model_name: qwen3-coder:30b
-    litellm_params: {model: "ollama_chat/qwen3-coder:30b", api_base: "http://dgx2:11434"}
-  - model_name: qwen3-coder:30b
-    litellm_params: {model: "ollama_chat/qwen3-coder:30b", api_base: "http://dgx3:11434"}
-  # qwen3:32b
-  - model_name: qwen3:32b
-    litellm_params: {model: "ollama_chat/qwen3:32b", api_base: "http://dgx1:11434"}
-  - model_name: qwen3:32b
-    litellm_params: {model: "ollama_chat/qwen3:32b", api_base: "http://dgx2:11434"}
-  - model_name: qwen3:32b
-    litellm_params: {model: "ollama_chat/qwen3:32b", api_base: "http://dgx3:11434"}
+  # small: older or smaller GPU. Short documents, one call at a time.
+  - model_name: small
+    litellm_params:
+      model: ollama_chat/qwen3:8b
+      api_base: "http://small-host:11434"
+      extra_body: {truncate: false}
+      max_parallel_requests: 1          # per-deployment limit, documented under litellm_params (docs.litellm.ai/docs/routing)
+  # medium: mid-size GPU. Normal documents. Also a reasonable critic.
+  - model_name: medium
+    litellm_params:
+      model: ollama_chat/qwen3-coder:30b
+      api_base: "http://medium-host:11434"
+      extra_body: {truncate: false}
+      max_parallel_requests: 2
+  # large: biggest GPU. Long documents and code.
+  - model_name: large
+    litellm_params:
+      model: ollama_chat/qwen3-coder-next
+      api_base: "http://large-host:11434"
+      extra_body: {truncate: false}
+      max_parallel_requests: 2
 
 router_settings:
-  routing_strategy: least-busy
+  routing_strategy: least-busy         # spelling with a hyphen, as in the routing docs
+  num_retries: 0                        # do not hide a full pool: offload-mcp wants the 429/503 and falls back
+                                        # (a Router argument in LiteLLM's source; the routing docs list it under litellm_params and
+                                        # litellm_settings: check on your version)
 
 general_settings:
   master_key: os.environ/LITELLM_MASTER_KEY
   database_url: os.environ/DATABASE_URL   # Postgres: spend logs, virtual keys, per-user tracking
   store_model_in_db: true
-  user_header_mappings:                   # Open WebUI forwards the signed-in user's email in this header
+  user_header_mappings:                   # Open WebUI forwards the signed-in user's email in this header; found in
+                                          # LiteLLM's source, not in its config docs page: check on your version
     - header_name: X-OpenWebUI-User-Email
       litellm_user_role: customer

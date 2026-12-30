@@ -25,7 +25,7 @@ def test_tool_schema_is_small_and_typed():
     desc = tools["offload_edit"].description
     assert "busy" in desc
     assert "fallback_model: the cloud model you would run this job on yourself (and will, if this returns" in desc
-    assert "Used for cost accounting." in desc
+    assert "Cost baseline; with effort routing it also picks the local tier" in desc
 
 
 def test_report_not_found(tmp_path):
@@ -61,4 +61,4 @@ def test_example_config_loads_gateway_only():
     assert cfg.gateway.url == "http://litellm:4000" and cfg.gateway.api_key_env == "LITELLM_API_KEY"
     assert cfg.router.max_agent_slots == 4 and cfg.router.cooldown_s == 30
     assert not hasattr(cfg, "nodes") and not hasattr(cfg.telemetry.counterfactual, "model")
-    assert cfg.models.draft["docs"][0] == "qwen3-coder-next"
+    assert cfg.models.draft["docs"][0] == "small"

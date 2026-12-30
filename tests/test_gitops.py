@@ -87,7 +87,7 @@ def test_patch_mode_leaves_tree_clean_and_patch_applies(repo):
     assert rel == ".offload/patches/job-1.patch"
     assert git(repo, "status", "--porcelain") == ""          # tree clean (exclude entry added)
     git(repo, "apply", "--check", rel)                       # valid patch
-    assert "2 files changed, 3 insertions(+), 1 deletion(-)" in gitops.diffstat(root, changes, "patch")
+    assert "2 files changed, 3 insertions(+), 1 deletion(-)" in gitops.diffstat(changes)
 
 
 def test_write_mode_diffstat_and_no_commit(repo):
@@ -95,7 +95,7 @@ def test_write_mode_diffstat_and_no_commit(repo):
     changes = {"docs/a.md": ("one\ntwo\n", "one\nTWO\n"), "docs/new.md": (None, "# new\n")}
     head = git(repo, "rev-parse", "HEAD")
     gitops.apply_write(root, {p: n for p, (_o, n) in changes.items()}, list(changes))
-    stat = gitops.diffstat(root, changes, "write")
+    stat = gitops.diffstat(changes)
     assert "docs/a.md" in stat and "(new)" in stat and "2 files changed" in stat
     assert git(repo, "rev-parse", "HEAD") == head
     assert "M docs/a.md" in git(repo, "status", "--porcelain")
@@ -105,3 +105,40 @@ def test_bad_job_id(repo):
     root = gitops.resolve_repo(str(repo))
     with pytest.raises(gitops.GitOpsError):
         gitops.write_patch(root, "../evil", "x")
+
+
+# ---- protected branch patterns ----
+
+
+
+@pytest.mark.parametrize("branch,protected,refused", [
+    ("release/1.2", ["release/*"], True),
+    ("release/1.2/hotfix", ["release/*"], True),
+    ("releases", ["release/*"], False),
+    ("feature/x", ["release/*", "main"], False),
+    ("main", ["main"], True),
+    ("hotfix-1", ["hotfix-?"], True),
+    ("feature/main", ["main"], False),
+])
+def test_protected_branches_accept_patterns(tmp_path, branch, protected, refused):
+    r = tmp_path / "r"
+    r.mkdir()
+    run = lambda *a: subprocess.run(["git", "-C", str(r), *a], check=True, capture_output=True)  # noqa: E731
+    run("init", "-q", "-b", "main")
+    run("config", "user.email", "t@t")
+    run("config", "user.name", "t")
+    (r / "a.md").write_text("x\n")
+    run("add", "-A")
+    run("commit", "-qm", "i")
+    if branch != "main":
+        run("checkout", "-q", "-b", branch)
+    if refused:
+        with pytest.raises(gitops.GitOpsError, match="protected branch"):
+            gitops.check_preconditions(r, ["a.md"], protected)
+    else:
+        assert gitops.check_preconditions(r, ["a.md"], protected) == branch
+
+
+def test_diffstat_names_each_file_once_with_its_own_counts():
+    stat = gitops.diffstat({"z.md": ("a\n", "a\nb\nc\n"), "docs/b.md": ("a\n", "b\n")}).splitlines()
+    assert stat == [" z.md | 2 ++", " docs/b.md | 2 +-", " 2 files changed, 3 insertions(+), 1 deletion(-)"]

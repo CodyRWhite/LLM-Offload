@@ -2,373 +2,181 @@
 
 # llm-offload
 
-**Let your own GPUs write the docs. Keep the cloud model for planning and review.**
-
-[![CI](https://github.com/CodyRWhite/llm-offload/actions/workflows/ci.yml/badge.svg)](https://github.com/CodyRWhite/llm-offload/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/CodyRWhite/llm-offload)](https://github.com/CodyRWhite/llm-offload/releases)
-[![PyPI](https://img.shields.io/pypi/v/llm-offload-mcp)](https://pypi.org/project/llm-offload-mcp/)
-[![Python](https://img.shields.io/pypi/pyversions/llm-offload-mcp)](https://pypi.org/project/llm-offload-mcp/)
-[![GHCR](https://img.shields.io/badge/ghcr.io-llm--offload-2ea44f?logo=github)](https://github.com/CodyRWhite/llm-offload/pkgs/container/llm-offload)
-[![License](https://img.shields.io/github/license/CodyRWhite/llm-offload)](LICENSE)
-[![MCP](https://img.shields.io/badge/MCP-server-6f42c1)](https://registry.modelcontextprotocol.io)
-[![Sponsors](https://img.shields.io/github/sponsors/CodyRWhite)](https://github.com/sponsors/CodyRWhite)
+**Small edits on your own GPUs. The cloud model plans and reviews.**
 
 </div>
 
-<!-- mcp-name: io.github.codyrwhite/llm-offload -->
-
 <p align="center">
-  <img src="docs/assets/architecture.svg" alt="Architecture: Claude orchestrator calls offload-mcp over stdio, which calls a LiteLLM gateway that load-balances three Ollama nodes; Open WebUI uses the same gateway" width="900">
+  <a href="https://github.com/CodyRWhite/llm-offload/actions/workflows/ci.yml"><img alt="Tests" src="https://github.com/CodyRWhite/llm-offload/actions/workflows/ci.yml/badge.svg?branch=integration"></a>
+  <a href="https://github.com/CodyRWhite/llm-offload/releases"><img alt="Release" src="https://img.shields.io/github/v/release/CodyRWhite/llm-offload?include_prereleases"></a>
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-2ea44f"></a>
+  <img alt="Status: early software" src="https://img.shields.io/badge/status-early%20software-d29922">
+  <br>
+  <a href="pyproject.toml"><img alt="Python 3.10 or newer" src="https://img.shields.io/badge/python-3.10%2B-3776ab?logo=python&amp;logoColor=white"></a>
+  <a href="https://modelcontextprotocol.io"><img alt="MCP server" src="https://img.shields.io/badge/MCP-server-6f42c1"></a>
+  <a href="https://github.com/CodyRWhite/llm-offload/pkgs/container/llm-offload"><img alt="Container image on ghcr.io" src="https://img.shields.io/badge/ghcr.io-llm--offload-333333?logo=github"></a>
 </p>
 
-## Why
+<!-- mcp-name: io.github.codyrwhite/llm-offload -->
 
-Cloud tokens are expensive, and a lot of what an agent spends them on is routine: rewriting a README after a feature lands, updating docstrings, making a small, well-specified edit. That work does not need a frontier model. It needs a decent local one and someone checking the risky parts.
+llm-offload is an MCP server that hands small, well-described edits to models on your own servers, through a
+[LiteLLM](https://github.com/BerriAI/litellm) gateway. Rewriting a README after a feature lands does not need a
+frontier model. It needs a decent local one, and someone who checks the risky parts.
 
-`llm-offload` is an MCP server (`offload-mcp`) that hands that bounded work to local models you own, for example Qwen models on a few GPU boxes, through a [LiteLLM](https://github.com/BerriAI/litellm) proxy. The cloud model only plans the job and reviews the hunks the pipeline flagged. It passes file **paths, not contents**, so the tokens it spends stay small. Package name on PyPI is `llm-offload-mcp`, the import package is `offload_mcp`, and the command is `offload-mcp`.
+- **Few cloud tokens.** The cloud model passes file paths and a brief, never contents, and reads back only the flagged parts.
+- **Checked before you see it.** Plain code validates each draft, a second local pass reviews it, and bad drafts are retried.
+- **Only the change is kept.** White space and wrapping outside the edit are put back as they were.
+- **Never in the way.** When your servers are busy it says so at once, and the cloud model does the job itself.
+- **Safe by construction.** It writes only the files you list, refuses secrets and protected branches, and never commits or pushes.
 
-## Features
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/overview-dark.svg">
+    <img alt="Overview: the orchestrator in the cloud calls offload-mcp on your machine over stdio. offload-mcp calls a LiteLLM gateway, which sends each job to one of several model servers of different sizes. Open WebUI uses the same gateway. A busy or failed job goes to a cloud subagent instead." src="docs/images/overview-light.svg" width="800">
+  </picture>
+</p>
 
-- Three MCP tools: capacity check, edit, and a debug report.
-- Gateway-only: talks to a LiteLLM proxy (OpenAI-compatible API), never to the nodes. LiteLLM picks the node; every call is tagged so it shows up in LiteLLM's spend logs.
-- Capacity-aware admission control: a slot cap per process, a learned tokens/sec per model (EWMA) for wait estimates, a cooldown after the gateway says 429/503, and a model preference list per task.
-- Draft, deterministic validation, local critic, bounded retry, then flagging. Models return whole files and the server computes the diff itself.
-- Always flags what matters: code fences, shell commands, config blocks, hardware-sensitive patterns, every validator warning and critic issue.
-- Safe by construction: path allowlist, refuses `main`/`integration`, never commits or pushes, holds no Anthropic API key.
-- `busy` / `failed` results tell the orchestrator to fall back to a cloud subagent with the same brief.
-- Per-job telemetry (JSONL and/or webhook) with LiteLLM call IDs and a token-level counterfactual priced as the cloud model you pass as `fallback_model`.
-- stdio by default, `streamable-http` available. Docker image included.
+> **Status: early software (0.x).** The automated tests use a stand-in gateway. Parts were also tried by hand on a live
+> LiteLLM with Ollama, in two small tests. Load on a full pool, the shared limit against a real service and the
+> HTTP transport have not been tried. [What was tested and what was not](docs/limitations.md#what-was-tested)
+
+## What it looks like
+
+There are no screens: Claude Code calls a tool and gets a short answer. This is a real call to `offload_edit` and its
+real answer; only the folder is shortened. A small stand-in played the gateway and the model, so it shows the tool, not the
+quality of a model.
+
+The call:
+
+```json
+{
+  "task": "docs",
+  "brief": "The new --port option (src/cli.py) sets the port. Correct docs/setup.md, which says the port cannot be changed. Change nothing else.",
+  "paths": ["docs/setup.md"],
+  "context_paths": ["src/cli.py"],
+  "repo": "/path/to/notes-app",
+  "fallback_model": "haiku"
+}
+```
+
+The answer:
+
+```json
+{
+  "status": "done",
+  "job_id": "docs-20261230T225219-cd86",
+  "route": "local",
+  "fallback_model": "haiku",
+  "node": "small-host",
+  "model": "small",
+  "summary": "Replaced the statement that the port is fixed with the --port option.",
+  "diffstat": " docs/setup.md | 6 +++++-\n 1 file changed, 5 insertions(+), 1 deletion(-)",
+  "flagged": [
+    {
+      "file": "docs/setup.md",
+      "hunk": "@@ -8,7 +8,11 @@",
+      "reason": "shell commands in code block"
+    },
+    {
+      "file": "docs/setup.md",
+      "hunk": "@@ -8,7 +8,11 @@",
+      "reason": "validator: command `notes-app` not found in repo or on PATH"
+    }
+  ],
+  "patch_path": null,
+  "rounds": 1,
+  "critic": "ran"
+}
+```
+
+The edit is in the working tree, uncommitted. The cloud model looks at the flagged hunk and commits it:
+
+```diff
+-The port cannot be changed.
++To use another port, add `--port`:
++
++```bash
++notes-app serve --port 9000
++```
+```
+
+## What is in it
+
+| Part | What it does |
+|---|---|
+| [`offload_edit`](docs/usage.md#offload_edit) | Tool. Runs one edit on a local model and returns a summary and the hunks to review |
+| [`offload_status`](docs/usage.md#offload_status) | Tool. A cheap look at what is free, and how long a job would wait |
+| [`offload_report`](docs/usage.md#offload_report) | Tool. The full record of one job, for debugging |
+| [Router](docs/how-it-works.md#1-router) | Picks a model group by size, speed and load, and optionally by the effort a job needs |
+| [Telemetry](docs/telemetry.md) | One record per job, with tokens and an estimate of what the cloud would have spent |
+| [Gateway files](deploy/README.md) | Example settings for LiteLLM, Ollama and Open WebUI, with a checklist |
+
+The package is called `llm-offload-mcp`, the import package is `offload_mcp`, and the command is `offload-mcp`.
 
 ## How it works
 
 <p align="center">
-  <img src="docs/assets/pipeline.svg" alt="Pipeline: Router, Draft, Validate, Critic with a retry loop, then Flag, Apply and the result" width="900">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/pipeline-dark.svg">
+    <img alt="Pipeline: the router picks a model group or answers busy. The local model drafts whole files, plain code validates them, and a local critic reviews the diff. Errors go back to the draft, up to three rounds. What passes is flagged, applied to the working tree or a patch file, and returned to the orchestrator, which reviews the flagged hunks and commits." src="docs/images/pipeline-light.svg" width="800">
+  </picture>
 </p>
 
-1. **Router.** Admission control in front of the gateway. During a cooldown, or with all `max_agent_slots` in use, or when the estimated wait `(inflight + 1) * expected_tokens / tps` exceeds `max_wait_s`, the job returns `busy` immediately (optionally polling for `queue_wait_s` first). Otherwise it tries the task's first model group; on 429/503 it tries the next, and if all are busy it starts the cooldown and returns `busy`. LiteLLM chooses the node.
-2. **Draft.** The local model gets the brief, context files and target files, and returns every changed file in full between `<<<FILE path>>>` / `<<<END>>>` markers. Whole files, because small models write broken diffs.
-3. **Validate.** Plain code, no LLM. Hard errors trigger a retry: file outside `paths`, unparsable output, unbalanced fences, `.py` failing `py_compile`, `.sh` failing `bash -n`, invalid JSON/YAML, a docs file shrinking by more than 60 percent. Soft findings (missing relative links, backticked paths that do not exist, unknown commands in code blocks) become flags.
-4. **Critic.** A second, local pass reviews the diff against the context files and returns JSON issues. High severity sends the job back to Draft with the issues attached; the rest become flags.
-5. **Retry.** Up to `max_rounds` (default 3). Out of rounds means `failed` and nothing is written.
-6. **Flag.** Hunks touching code fences, shell commands or config blocks, or matching `flag_patterns`, plus all warnings and critic issues, are flagged as `{file, hunk, reason}`.
-7. **Apply.** `mode="write"` puts the edits in the working tree, uncommitted. `mode="patch"` writes `.offload/patches/<job_id>.patch` and leaves the tree alone.
-8. **Result.** `{summary, diffstat, flagged[]}` goes back to the orchestrator, which reads only the flagged hunks and commits.
+If no round gives a good draft, the job is `failed` and nothing is written. Each step is described in
+[how it works](docs/how-it-works.md).
 
-## Quick start
+## Install
 
-You need a LiteLLM proxy reachable over the network, serving the model group names from your config, and a virtual key for this host exported as `LITELLM_API_KEY`. See [deploy/README.md](deploy/README.md) to set one up.
+You need Python 3.10 or newer, and a LiteLLM gateway that serves your model groups. No gateway yet? Follow the
+[gateway checklist](deploy/README.md) first.
 
-### pip
+> [!WARNING]
+> The package is **not on PyPI**. Install it from the
+> [releases of this repository](https://github.com/CodyRWhite/llm-offload/releases). Don't install `llm-offload-mcp` by
+> its name alone: a package of that name there would not be this one.
 
 ```bash
-pip install llm-offload-mcp          # Python 3.10+
-offload-mcp --help
+pip install https://github.com/CodyRWhite/llm-offload/releases/download/v0.1.1/llm_offload_mcp-0.1.1-py3-none-any.whl
+curl -o offload.yaml https://raw.githubusercontent.com/CodyRWhite/llm-offload/v0.1.1/config/offload.example.yaml
 ```
 
-### uvx
-
-```bash
-uvx --from llm-offload-mcp offload-mcp --config /path/to/offload.yaml
-```
-
-### Docker
-
-```bash
-docker pull ghcr.io/codyrwhite/llm-offload:latest     # or a pinned tag, e.g. :v0.1.0
-```
-
-The image runs `offload-mcp` over stdio and reads `$OFFLOAD_CONFIG` (default `/config/offload.yaml`).
-
-### Create a config
-
-```bash
-curl -O https://raw.githubusercontent.com/CodyRWhite/llm-offload/integration/config/offload.example.yaml
-mv offload.example.yaml offload.yaml        # edit gateway.url and the model group names
-```
-
-Config path resolution: `--config`, then `$OFFLOAD_CONFIG`, then `config/offload.yaml`.
-
-### Register with Claude Code
+Set `gateway.url` and the model group names in `offload.yaml`, and export this machine's gateway key as
+`LITELLM_API_KEY`. Then register the server with Claude Code:
 
 ```bash
 claude mcp add offload --scope user -- offload-mcp --config /path/to/offload.yaml
 claude mcp list
 ```
 
-Docker variant. Repos must be mounted at the same absolute path as on the host, because the orchestrator passes host paths as `repo`:
+The [install guide](docs/install.md) also covers `uvx`, Docker, other MCP clients and a first job.
 
-```bash
-claude mcp add offload --scope user -- \
-  docker run -i --rm \
-    -v /home/me/src:/home/me/src \
-    -v /path/to/config:/config:ro \
-    -v offload-telemetry:/data \
-    -e LITELLM_API_KEY \
-    ghcr.io/codyrwhite/llm-offload:latest --config /config/offload.yaml
-```
+## Guides
 
-Point the JSONL sink at `/data/telemetry.jsonl` in that config; the config mount is read-only. The container must be able to reach the gateway, and `LITELLM_API_KEY` must be passed in (`-e LITELLM_API_KEY`).
+| Guide | What it is for |
+|---|---|
+| [Install](docs/install.md) | From the GitHub release to a server that Claude Code can call |
+| [Using it](docs/usage.md) | The tools, their answers, and the text for your `CLAUDE.md` |
+| [Gateway setup](deploy/README.md) | LiteLLM, its keys, Open WebUI and the firewall |
+| [Model servers](docs/model-servers.md) | Servers of different sizes, free memory, and one limit for all sessions |
+| [Settings](docs/configuration.md) | Every setting, a full example, and effort routing |
+| [How it works](docs/how-it-works.md) | What happens to a job, step by step |
+| [Troubleshooting](docs/troubleshooting.md) | Busy jobs, prompts that are too long, and replies that end badly |
+| [Telemetry and savings](docs/telemetry.md) | What is recorded, and how savings are estimated |
+| [Security](docs/security.md) | What it reads, writes and runs, and what risk is left |
+| [Limitations](docs/limitations.md) | What was tested, and what it cannot do |
 
-### Other MCP clients
+For developers of a shared limit, there is the [lease service contract](docs/LEASE-API.md). The
+[index](docs/INDEX.md) lists all documents.
 
-```json
-{
-  "mcpServers": {
-    "offload": {
-      "command": "offload-mcp",
-      "args": ["--config", "/path/to/offload.yaml"]
-    }
-  }
-}
-```
+## Contributing
 
-## Configuration
-
-Everything lives in one YAML file; relative paths resolve against the file's directory. The key knobs:
-
-| Section | Key | Meaning |
-|---|---|---|
-| `gateway` | `url`, `timeout_s` | The LiteLLM proxy. Calls go to `POST {url}/v1/chat/completions` |
-| `gateway` | `api_key_env` | Name of the env var holding the virtual key (default `LITELLM_API_KEY`). The key never goes in the file |
-| `gateway` | `end_user_id` | Sent as `x-litellm-end-user-id`; default `offload@<hostname>` |
-| `models` | `draft.docs`, `draft.code`, `critic` | Preference lists, best first. LiteLLM model group names (`model_name` in the gateway config) |
-| `router` | `max_agent_slots` | Concurrent gateway calls per offload-mcp process; the rest is headroom for humans |
-| `router` | `max_wait_s`, `queue_wait_s` | Busy threshold, and how long to poll for a free slot |
-| `router` | `cooldown_s` | After a 429/503 or connection error, new jobs return `busy` immediately for this long |
-| `router` | `expected_tokens`, `default_tps` | Inputs to the wait estimate; `default_tps` seeds tokens/sec until the EWMA learns real values |
-| `pipeline` | `max_rounds`, `critic_enabled` | Draft rounds; critic on/off |
-| `pipeline` | `protected_branches` | Default `[main, integration]`; jobs refuse to run there |
-| `pipeline` | `flag_patterns` | Regexes always flagged for cloud review |
-| `pipeline` | `allowlisted_commands` | Only these get `<cmd> --help` run to check CLI flags. Empty by default |
-| `telemetry` | `sinks`, `prices_path`, `counterfactual` | Where records go, price table, savings model |
-
-<details>
-<summary>Full example config (config/offload.example.yaml)</summary>
-
-```yaml
-gateway:
-  url: "http://litellm:4000"
-  api_key_env: LITELLM_API_KEY      # name of the env var, never the key itself
-  timeout_s: 900
-
-models:
-  draft:
-    docs: ["qwen3-coder-next", "qwen3-coder:30b"]
-    code: ["qwen3-coder-next", "qwen3-coder:30b"]
-  critic: ["qwen3:32b"]
-
-router:
-  max_agent_slots: 4
-  max_wait_s: 120
-  queue_wait_s: 0
-  cooldown_s: 30
-  expected_tokens: {docs: 3000, code: 3000, critic: 800}
-  default_tps: {"qwen3-coder-next": 40, "qwen3-coder:30b": 35, "qwen3:32b": 8}
-  default_tps_fallback: 20
-
-pipeline:
-  max_rounds: 3
-  max_file_bytes: 204800
-  critic_enabled: true
-  shrink_threshold: 0.6
-  protected_branches: [main, integration]
-  max_flagged: 30
-  allowlisted_commands: []
-  flag_patterns: ['\bfans?\b', '\bpwm\b', '\bfirmware\b', '\brollback\b', '\brm\s', '\bsudo\b']  # abbreviated
-
-telemetry:
-  prices_path: prices.yaml
-  sinks:
-    - {type: jsonl, path: ".offload/telemetry.jsonl"}
-    # - {type: http, url: "http://metrics.example/offload", timeout_s: 3}
-  counterfactual:                 # priced as each job's fallback_model
-    orchestrator_model: sonnet
-    tokenizer_factor: 1.0
-    agent_turns: 6
-    cached_prefix_tokens: 8000
-    cache_write_tokens: 8000
-```
-
-The shipped file has more options and comments, including the complete `flag_patterns` list.
-
-</details>
-
-## Tools
-
-| Tool | Parameters | Returns |
-|---|---|---|
-| `offload_status()` | none | `local_available`, `gateway_reachable`, `inflight`, `slots`, `cooldown_s`, and per model group `tps` and `est_wait_s`. Cheap; call when unsure |
-| `offload_edit(...)` | `task` (`docs` or `code`), `brief`, `paths`, `repo`, `fallback_model`, `context_paths?`, `mode?` (`write` default, or `patch`), `job_id?`, `max_wait_s?` | `status` (`done`, `busy`, `failed`), `job_id`, `route`, `fallback_model`, `node`, `model`, `summary`, `diffstat`, `flagged[]`, `patch_path`, `rounds`. `busy`/`failed` add `reason`; `busy` adds `best_est_wait_s`; `failed` adds `retryable` |
-| `offload_report(job_id)` | `job_id` | The full telemetry record. Debug only |
-
-`fallback_model` is required: the cloud model you would run this job on yourself (and will, if this returns busy or failed), for example `haiku`, `sonnet` or `opus`. It is used for cost accounting only. Non-empty, at most 64 characters, `[A-Za-z0-9._:-]+`.
-
-`paths` are the repo-relative files the model may change (nonexistent ones may be created). `context_paths` are read-only source-of-truth files. `repo` is an absolute path on a branch other than `main`/`integration`, with no uncommitted changes in `paths`.
-
-<details>
-<summary>Sample offload_edit result</summary>
-
-```json
-{
-  "status": "done",
-  "job_id": "20261214-a1b2c3",
-  "route": "local",
-  "fallback_model": "sonnet",
-  "node": "dgx2",
-  "model": "qwen3-coder-next",
-  "summary": "Rewrote the install section and updated the config table to match the new flags.",
-  "diffstat": " README.md | 41 +++++++++++++++++++++++-----------\n 1 file changed, 28 insertions(+), 13 deletions(-)",
-  "flagged": [
-    {"file": "README.md", "hunk": "@@ -12,6 +12,9 @@", "reason": "touches code fence"},
-    {"file": "README.md", "hunk": "@@ -40,4 +43,4 @@", "reason": "matches flag pattern: sudo"}
-  ],
-  "patch_path": null,
-  "rounds": 2
-}
-```
-
-The `job_id` and flag reasons above are illustrative. Review a flagged hunk with `git diff -U3 -- README.md` and jump to its `@@` header.
-
-</details>
-
-## Telemetry and savings
-
-Every job, including `busy` and `failed` ones, writes one JSON record to each configured sink (a JSONL file by default, optionally an HTTP POST). Records are not returned to the orchestrator beyond the `job_id`. A record carries the route, `fallback_model`, the node that served the first draft call (plus `nodes` if calls landed on several), model, `litellm_call_ids`, local tokens in and out per stage (from the gateway's `usage` block; `null` if it is missing), rounds, seconds, tokens/sec, flag and file counts, a counterfactual, and an estimated cloud overhead. `node` comes from the `x-litellm-model-api-base` response header and is `null` if the gateway does not send it. `local_cache` is always `null` because the gateway does not report KV-cache hits; local tokens cost nothing, so this does not affect savings.
-
-The counterfactual estimates what a cloud subagent running the job's `fallback_model` would have spent on the **first successful draft round** (the cloud would not repeat the local model's mistakes):
-
-```text
-in          = draft_in  * tokenizer_factor * agent_turns
-out         = draft_out * tokenizer_factor
-cache_read  = cached_prefix_tokens * agent_turns
-cache_write = cache_write_tokens
-```
-
-`cloud_overhead` estimates what the orchestrator spends calling the tool and reading the result (`len(args)/4` in, `len(result)/4` out). For real numbers, join on `job_id` with Claude Code OpenTelemetry data.
-
-**The dollar fields are a convenience estimate.** The authoritative cost calculation is done by the orchestrator's nightly job, from these records plus LiteLLM spend logs, joined on `job_id`. Every gateway call carries `job_id`, `task`, `stage`, `round` and `fallback_model` in `x-litellm-spend-logs-metadata`. Estimates use `config/prices.yaml` (USD per million tokens, per model and token type, keyed by `fallback_model`). **Prices ship as `null`.** Copy `config/prices.example.yaml`, fill it from the official pricing page, and until you do, every dollar field stays `null` while token fields still populate. On a subscription plan the real currency is usage limits; dollars are only a proxy.
-
-## Cluster setup
-
-The reference setup is three identical Ollama nodes. Apply `deploy/ollama.env` (or the systemd override `deploy/ollama-override.conf`) on each:
-
-| Variable | Value | Why |
-|---|---|---|
-| `OLLAMA_HOST` | `0.0.0.0:11434` | LAN access; firewall to the gateway only |
-| `OLLAMA_MAX_LOADED_MODELS` | `3` | Keep the draft, fallback and critic models resident |
-| `OLLAMA_KEEP_ALIVE` | `-1` | Never unload |
-| `OLLAMA_NUM_PARALLEL` | `2` | Start low if memory bandwidth is the limit |
-| `OLLAMA_MAX_QUEUE` | `4` | Fail fast with 503 instead of queueing deeply |
-
-Model tags are config, not code.
-
-### Gateway and per-user tracking
-
-Run LiteLLM and Open WebUI on a machine off the GPU nodes. `deploy/litellm.config.yaml` lists every model on every node with `routing_strategy: least-busy`, stores spend logs and keys in Postgres (`DATABASE_URL`), and maps the `X-OpenWebUI-User-Email` header to a LiteLLM customer. `deploy/open-webui.env` turns on `ENABLE_FORWARD_USER_INFO_HEADERS` so each person's chats show up as their own row on the LiteLLM Logs page. Create a dedicated virtual key for Open WebUI and one per offload-mcp host; never hand out the master key. Step by step, including the verification curl: [deploy/README.md](deploy/README.md).
-
-Agents use the same gateway. Each offload-mcp call sends `x-litellm-end-user-id` (`offload@<hostname>` by default), `x-litellm-spend-logs-metadata` and `x-litellm-tags: offload,<task>,<stage>`, so agent traffic is separable from human traffic. offload-mcp cannot see human load, so it infers it from observed throughput and caps itself at `max_agent_slots` per process. If the gateway is down, jobs return `busy` and the orchestrator falls back to cloud. Full spec and rollout phases: [docs/PLAN.md](docs/PLAN.md).
-
-## Orchestrator integration
-
-The step-by-step brief for the orchestrating agent (bring-up phases, measurement, redo tracking) is in [docs/HANDOFF.md](docs/HANDOFF.md). The short version for your `CLAUDE.md`; keep it stable, since edits break prompt caching:
-
-```markdown
-## Offloading to the internal cluster
-- Docs phases (README, guides, changelogs, comments/docstrings) go to `offload_edit` with task="docs".
-- Pass **paths, never file contents**. Put source-of-truth files in context_paths.
-- The brief must be self-contained: goal, audience, what to change, what not to touch, facts to use.
-- Batch: one docs job per feature merge, not per change.
-- On `done`: read `summary` + `diffstat`, then `git diff` only the flagged hunks. Fix or reject, then commit.
-- On `busy`: spawn a cloud subagent with the same brief. Don't wait or poll.
-- On `failed` with retryable=true: retry once, then use the cloud subagent. Never loop.
-- On `failed` with retryable=false: read `reason`, fix the precondition, or use the cloud subagent.
-```
-
-## Security model
-
-- **Path allowlist.** The model may only write files listed in `paths`. Absolute paths, `..` escapes, symlink escapes and anything under `.git` are rejected, and so is any file the model returns that is not listed. Files over `max_file_bytes` and binary files are refused.
-- **What gets executed.** Only an in-process `py_compile` on `.py`, `bash -n` on `.sh`, and `<cmd> --help` for commands you explicitly list in `allowlisted_commands` (empty by default). Model output is never run.
-- **Git.** offload-mcp never commits or pushes. It refuses to run on `main` or `integration`, and when the target paths have uncommitted changes. `mode="patch"` leaves the working tree untouched.
-- **Secrets and network.** No Anthropic API key is held; cloud fallback is done by the orchestrator. The LiteLLM virtual key is read from an environment variable named in the config, never stored in the config file or logged. Firewall Ollama ports to the gateway; give each offload-mcp host its own virtual key.
-- **Residual risk.** Plausible but wrong text can pass both local checks. That is why commands, config and hardware-sensitive content are always flagged for cloud review, and why you should review the flagged hunks rather than skim them. Repo files are treated as untrusted input to the model, but prompt injection is not fully solvable; the allowlist limits what it can touch.
-
-## Limitations and status
-
-Early software (v0.1).
-
-- Tested against a mocked LiteLLM (`httpx.MockTransport`) only. The real response `usage` block, the `x-litellm-*` response headers, the 429/503 behaviour under load, `user_header_mappings` and Qwen3 `<think>` stripping are not yet verified against a live gateway.
-- Prompts have not been tuned on real Qwen output. Check the first drafts carefully.
-- The `streamable-http` transport has not been exercised.
-- The `--help` flag check is off until you allow-list commands.
-- Code edits (`task="code"`) are the second priority after docs; track the redo rate before relying on them.
-
-## Development
-
-```bash
-git clone https://github.com/CodyRWhite/llm-offload.git && cd llm-offload
-python -m venv .venv && . .venv/bin/activate
-pip install -e '.[test]'
-pytest
-```
-
-Tests fake the LiteLLM gateway, so no network or GPU is needed. Work on a `feature/<topic>` branch and merge into `integration`.
-
-## Branching and pull requests
-
-```
-feature/* | fix/* | docs/* | chore/* | ci/*  →  integration  →  main
-```
-
-- Work happens on topic branches that merge into `integration`. `main` only accepts pull requests **from `integration`**.
-- Every PR runs **CI**: the test matrix on Python 3.10–3.13 against `mcp` 1.x and 2.x, a stdio smoke test, and a build of the dist and the image.
-- Every PR also runs **PR checks**:
-  - The branch flow above is enforced.
-  - PR titles must use [Conventional Commits](https://www.conventionalcommits.org/) (`feat(router): …`).
-  - Dependency review fails on high-severity advisories.
-  - On PRs into `main`, a warning appears if the package changed without a version bump.
-- Branch rules are kept as code in [`.github/rulesets/`](.github/rulesets):
-  - `main`: no direct pushes, force-pushes or deletion. Merges go through a PR with all checks green.
-  - `integration`: no force-pushes or deletion.
-  - `v*` tags: immutable.
-
-  Apply or update them with (repo admin):
-
-  ```bash
-  for f in .github/rulesets/*.json; do
-    gh api -X POST repos/CodyRWhite/llm-offload/rulesets --input "$f"
-  done
-  ```
-
-## Releasing
-
-1. On a topic branch, bump the version in `pyproject.toml` and `server.json` (CI fails if they disagree). Merge into `integration`.
-2. Tag the `integration` commit and push the tag: `git tag vX.Y.Z && git push origin vX.Y.Z`.
-3. Open a PR from `integration` to `main` and merge it once the checks are green.
-
-The `v*` tag triggers `.github/workflows/release.yml`. It checks that the tag matches both version files and that the commit is on `integration`, then reruns CI. After that it:
-
-- builds the sdist and wheel,
-- pushes `ghcr.io/codyrwhite/llm-offload` for amd64 and arm64,
-- creates the GitHub Release, marked as a pre-release while the version is 0.x,
-- publishes to **PyPI** (trusted publishing) and the **MCP Registry** (`io.github.codyrwhite/llm-offload`, GitHub OIDC).
-
-The PyPI and MCP Registry steps run only after this one-time setup:
-
-1. On PyPI, add a [pending trusted publisher](https://docs.pypi.org/trusted-publishers/adding-a-publisher/) with project `llm-offload-mcp`, owner `CodyRWhite`, repository `llm-offload`, workflow `release.yml`, and environment `pypi`.
-2. Create the environment and turn the steps on:
-
-   ```bash
-   gh api -X PUT repos/CodyRWhite/llm-offload/environments/pypi
-   gh variable set PYPI_ENABLED --body true --repo CodyRWhite/llm-offload
-   ```
+Tests need no network and no GPU. [CONTRIBUTING.md](CONTRIBUTING.md) has the setup, the branch rules and the release steps.
 
 ## Sponsor
 
-This project exists because I wanted my own GPUs to do the boring work. If it saves you tokens and you would like to see it kept maintained, sponsorship helps cover GPU hardware time for testing against real models and the ongoing maintenance of the project. Thank you either way for using it and for the bug reports.
-
-<p align="center">
-  <a href="https://github.com/sponsors/CodyRWhite"><img src="https://img.shields.io/badge/Sponsor-CodyRWhite-ea4aaa?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Sponsor CodyRWhite on GitHub Sponsors"></a>
-</p>
+This project exists because I wanted my own GPUs to do the boring work. If it saves you tokens and you would like to see
+it kept maintained, [sponsorship](https://github.com/sponsors/CodyRWhite) helps cover GPU hardware time for testing
+against real models, and the ongoing maintenance. Thank you either way for using it and for the bug reports.
 
 ## License
 

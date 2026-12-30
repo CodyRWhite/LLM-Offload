@@ -15,7 +15,9 @@ Rules:
 <<<FILE path/relative/to/repo>>>
 ...complete new file content...
 <<<END>>>
-3. Output only files that you changed. Keep everything you were not asked to change byte-for-byte identical.
+3. Output only files that you changed. Keep everything you were not asked to change byte-for-byte identical: \
+line breaks, special spaces and the end of the file too. The lines "=== TARGET FILE: ... ===" and \
+"=== END TARGET FILE ===" only frame the files here and are never part of one.
 4. Do not write any prose outside the markers, except exactly one line starting with "SUMMARY:" \
 (one short sentence describing what you changed).
 5. Do not invent facts, commands, flags, paths, numbers or hardware settings. If the context files \

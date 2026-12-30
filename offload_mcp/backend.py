@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import socket
 import time
 from dataclasses import dataclass
@@ -19,6 +20,7 @@ except ImportError:  # pragma: no cover - sandbox without httpx
     import httpx2 as httpx  # type: ignore[no-redef]
 
 from .config import GatewayCfg
+from .tokens import cached_extra
 
 log = logging.getLogger("offload.backend")
 
@@ -27,6 +29,8 @@ H_MODEL_ID = "x-litellm-model-id"
 H_DURATION = "x-litellm-response-duration-ms"
 H_CALL_ID = "x-litellm-call-id"
 BODY_LIMIT = 300
+_CONTEXT_RE = re.compile(r"context[ _-]?(length|window|size)|maximum context|too many tokens|input is too long|"
+                         r"prompt is too long|exceeds? the (maximum|max) ", re.IGNORECASE)
 
 
 class BackendError(Exception):
@@ -35,6 +39,14 @@ class BackendError(Exception):
 
 class BusyError(BackendError):
     """Gateway answered 429 or 503 (no capacity)."""
+
+    def __init__(self, msg: str, retry_after_s: float | None = None) -> None:
+        super().__init__(msg)
+        self.retry_after_s = retry_after_s
+
+
+class ContextTooLargeError(BackendError):
+    """400/413: the prompt does not fit this group's context window. Another (larger) group may take it."""
 
 
 class GatewayDownError(BackendError):
@@ -58,6 +70,7 @@ class CallMeta:
     stage: str                 # "draft" | "critic"
     round: int
     fallback_model: str | None
+    effort: str | None = None  # router.effort label that picked the groups, if any
 
 
 @dataclass
@@ -71,6 +84,9 @@ class ChatResult:
     duration_ms: float | None = None   # x-litellm-response-duration-ms
     call_id: str | None = None
     wall_s: float = 0.0
+    finish_reason: str | None = None   # "stop", "length" (cut off by the token limit), ...
+    cached_tokens: int = 0             # prompt tokens the gateway reports apart from prompt_tokens (see tokens.cached_extra)
+    reasoning_chars: int = 0           # size of message.reasoning_content (never used as an answer; only to explain an empty reply)
 
 
 def default_end_user_id() -> str:
@@ -82,6 +98,15 @@ def _node_host(api_base: str | None) -> str | None:
         return None
     u = urlparse(api_base if "//" in api_base else "//" + api_base)
     return u.hostname or None
+
+
+def _retry_after(value: str | None) -> float | None:
+    """Seconds from a Retry-After header; HTTP-dates and garbage give None."""
+    try:
+        v = float(value) if value is not None else None
+    except ValueError:
+        return None
+    return v if v is not None and v >= 0 else None
 
 
 def _opt_int(v: Any) -> int | None:
@@ -120,6 +145,8 @@ class GatewayBackend:
     def _headers(self, meta: CallMeta) -> dict[str, str]:
         metadata = {"job_id": meta.job_id, "task": meta.task, "stage": meta.stage,
                     "round": meta.round, "fallback_model": meta.fallback_model}
+        if meta.effort:
+            metadata["effort"] = meta.effort
         return {
             "Authorization": f"Bearer {self._api_key()}",
             "x-litellm-end-user-id": self.cfg.end_user_id or default_end_user_id(),
@@ -136,10 +163,14 @@ class GatewayBackend:
             return False
         return r.status_code == 200
 
-    async def chat(self, model: str, messages: list[dict[str, str]], meta: CallMeta) -> ChatResult:
+    async def chat(self, model: str, messages: list[dict[str, str]], meta: CallMeta,
+                   extra_body: dict[str, Any] | None = None) -> ChatResult:
+        """`extra_body`: the request fields for this call (gateway.extra_body merged with the group's);
+        default gateway.extra_body."""
         url = self.base_url + "/v1/chat/completions"
         payload: dict[str, Any] = {"model": model, "messages": messages, "stream": False,
-                                   "temperature": self.cfg.temperature, **self.cfg.extra_body}
+                                   "temperature": self.cfg.temperature,
+                                   **(self.cfg.extra_body if extra_body is None else extra_body)}
         headers = self._headers(meta)
         t0 = time.monotonic()
         try:
@@ -151,7 +182,12 @@ class GatewayBackend:
         wall = time.monotonic() - t0
         code = resp.status_code
         if code in (429, 503):
-            raise BusyError(f"{model}: HTTP {code}")
+            raise BusyError(f"{model}: HTTP {code}", _retry_after(resp.headers.get("retry-after")))
+        if code in (400, 413) and _CONTEXT_RE.search(resp.text[:2000]):
+            raise ContextTooLargeError(f"{model}: prompt does not fit the context window "
+                                       f"(HTTP {code}: {resp.text[:BODY_LIMIT]})")
+        if code == 408:      # the server was too slow for this request: say so, and let the next group try (not a bad request)
+            raise BackendError(f"{model}: HTTP 408, the server was too slow (request timeout)")
         if 400 <= code < 500:
             raise JobFailedError(f"gateway rejected the request: HTTP {code} for model {model}: "
                                  f"{resp.text[:BODY_LIMIT]}")
@@ -160,6 +196,9 @@ class GatewayBackend:
         try:
             data = resp.json()
             text = data["choices"][0]["message"]["content"]
+            finish = data["choices"][0].get("finish_reason")
+            msg = data["choices"][0]["message"]
+            reasoning = msg.get("reasoning_content") or msg.get("reasoning") if isinstance(msg, dict) else None
         except (ValueError, KeyError, IndexError, TypeError) as e:
             raise BackendError(f"{url}: malformed completion response ({type(e).__name__})") from e
 
@@ -178,4 +217,7 @@ class GatewayBackend:
             text=text or "", model=model, prompt_tokens=pt, completion_tokens=ct,
             node=_node_host(h.get(H_NODE)), model_id=h.get(H_MODEL_ID), duration_ms=duration_ms,
             call_id=h.get(H_CALL_ID), wall_s=wall,
+            finish_reason=finish if isinstance(finish, str) else None,
+            cached_tokens=cached_extra(usage),
+            reasoning_chars=len(reasoning) if isinstance(reasoning, str) else 0,
         )
