@@ -1,10 +1,11 @@
-<div align="center">
-
-# llm-offload
-
-**Small edits on your own GPUs. The cloud model plans and reviews.**
-
-</div>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/logo/logo-horizontal-dark.svg">
+    <img alt="llm-offload" src="docs/images/logo/logo-horizontal-light.svg" width="420">
+  </picture>
+  <br>
+  <b>Small edits on your own GPUs. The cloud model plans and reviews.</b>
+</p>
 
 <p align="center">
   <a href="https://github.com/CodyRWhite/llm-offload/actions/workflows/ci.yml"><img alt="Tests" src="https://github.com/CodyRWhite/llm-offload/actions/workflows/ci.yml/badge.svg?branch=integration"></a>
@@ -18,6 +19,8 @@
 </p>
 
 <!-- mcp-name: io.github.codyrwhite/llm-offload -->
+
+# llm-offload
 
 llm-offload is an MCP server that hands small, well-described edits to models on your own servers, through a
 [LiteLLM](https://github.com/BerriAI/litellm) gateway. Rewriting a README after a feature lands does not need a
