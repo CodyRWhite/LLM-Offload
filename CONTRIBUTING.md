@@ -27,7 +27,7 @@ Work on a topic branch, such as `feature/<topic>`, and open a pull request into 
 
 Every pull request runs **CI**:
 
-- the tests on Python 3.10 to 3.13, against `mcp` 1.x and 2.x,
+- the tests on Python 3.10 to 3.15, against `mcp` 1.x and 2.x,
 - a smoke test over stdio,
 - a build of the package and the image.
 
