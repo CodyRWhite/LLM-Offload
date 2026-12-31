@@ -23,7 +23,7 @@ body:
     id: gateway
     attributes:
       label: Gateway
-      description: The version of LiteLLM, and what serves the models behind it, such as Ollama or vLLM.
+      description: The version of LiteLLM, and what serves the models behind it, such as Ollama.
     validations:
       required: true
   - type: input
