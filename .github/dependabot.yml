@@ -1,0 +1,28 @@
+# Version updates go to integration, like every other change. Security updates always go to the default branch:
+# bring those over by hand, see CONTRIBUTING.md.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    target-branch: integration
+    schedule: {interval: weekly, day: monday}
+    commit-message: {prefix: ci}
+    groups:
+      actions:
+        patterns: ["*"]
+
+  - package-ecosystem: pip
+    directory: /
+    target-branch: integration
+    schedule: {interval: weekly, day: monday}
+    commit-message: {prefix: chore}
+    versioning-strategy: increase-if-necessary   # the lower limits in pyproject.toml stay as low as they are
+    groups:
+      python:
+        patterns: ["*"]
+
+  - package-ecosystem: docker
+    directory: /
+    target-branch: integration
+    schedule: {interval: weekly, day: monday}
+    commit-message: {prefix: chore}

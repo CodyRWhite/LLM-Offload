@@ -4,3 +4,16 @@ __pycache__/
 *.egg-info/
 config/offload.yaml
 config/prices.yaml
+
+# secrets and local settings
+.env
+.env.*
+!.env.example
+*.pem
+*.pfx
+*.key
+*.local.*
+
+# local work
+CLAUDE.md
+.venv/
