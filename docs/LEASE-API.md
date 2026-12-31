@@ -1,34 +1,35 @@
-# Lease service contract
+# Lease Service Contract
 
-For developers who want one limit for all sessions: the HTTP interface of an optional service that tells every
-`offload-mcp` process, on every host, whether a job may run now. How to use such a service is in
-[One limit for all sessions](model-servers.md#one-limit-for-all-sessions).
+Every session counts its own jobs and knows nothing of the others. `router.max_agent_slots` only counts inside one
+process, so with 30 sessions it can't stop 30 jobs reaching the servers. An optional lease service can: it tells every
+`offload-mcp` process, on every host, whether a job may run now.
 
-Why it is needed: `router.max_agent_slots` only counts inside one process. With
-30 sessions it cannot stop 30 jobs reaching the servers.
+This page is for developers who want to build one. It describes the HTTP interface. How to use such a service is in
+[One Limit for All Sessions](model-servers.md#one-limit-for-all-sessions).
 
-`offload-mcp` is the client. It does not ship a service. Any HTTP service that follows this page
-works. The client is [`offload_mcp/lease.py`](../offload_mcp/lease.py), and
+LLM-Offload is the client, and it does **not** ship a service. Any HTTP service that follows this page works. The
+client is [`offload_mcp/lease.py`](../offload_mcp/lease.py), and
 [`tests/fakes.py`](../tests/fakes.py) has a fake service that the tests use. The client has not been tried against a real
 service yet.
 
-## What the client does
+## What the Client Does
 
 The short version:
 
 | The service | The job |
 |---|---|
-| grants a lease | runs, on the granted group |
-| has no capacity (`429`, `409`) | is `busy` |
-| rejects the token (`401`, `403`) | fails |
-| cannot be used | runs under a local limit, marked `unbudgeted`, or is `busy` with `lease.required` |
-| loses the lease later | goes on, marked `lease_lost` |
+| Grants a lease | Runs, on the granted group |
+| Has no capacity (`429`, `409`) | Is `busy` |
+| Rejects the token (`401`, `403`) | Fails |
+| Cannot be used | Runs under a local limit, marked `unbudgeted`, or is `busy` with `lease.required` |
+| Loses the lease later | Goes on, marked `lease_lost` |
 
 In detail:
 
-1. After the files are read and the model groups that fit the job are chosen, and before the first
-   model call, the job asks for a lease. One lease per job, not per model call. It covers the draft
-   calls. **Critic calls are outside the lease**: they are short, and may go to another group.
+1. The job asks for a lease after the files are read and the model groups that fit the job are
+   chosen, and before the first model call. It is one lease per job, not per model call. It covers
+   the draft calls. **Critic calls are outside the lease**: they are short, and may go to another
+   group.
 2. Granted: the job runs, on the granted `group` and on no other. If that group turns out to be busy
    or broken, the job ends (`busy` or `failed`) instead of using a server it holds no slot on. The
    lease is released when the job ends, whatever the outcome (done, busy, failed, an error, or a
@@ -91,8 +92,8 @@ Responses:
 |---|---|---|
 | `201` (or `200`) | `{"lease_id": "...", "ttl_s": 600, "group": "medium"}` | Granted. `ttl_s` may be less than what was asked for; the client goes by the answer. `group` is optional and must be one of `groups`; the job then runs there and nowhere else. Without it the job may use any of `groups`. |
 | `429` (or `409`) | `{"status": "busy", "reason": "...", "retry_after_s": 20}` | No capacity. `reason` and `retry_after_s` are optional. |
-| `401`, `403` | any | The token is not accepted. The job fails. |
-| anything else | any | Treated as "service unusable" (see above). |
+| `401`, `403` | Any | The token is not accepted. The job fails. |
+| Anything else | Any | Treated as "service unusable" (see above). |
 
 ### `POST {url}/offload/leases/{lease_id}:renew`
 
@@ -101,23 +102,23 @@ Request: `{"ttl_s": 600}`. The new lifetime counts from now.
 | Status | Body | Meaning |
 |---|---|---|
 | `200` | `{"lease_id": "...", "ttl_s": 600}` | Renewed. The client goes by `ttl_s` if it is there. |
-| `404` | any | The lease has ended. The client marks the job as `lease_lost`. |
-| `401`, `403` | any | The token is not accepted any more. The job stops. |
-| anything else | any | Tried again, until the lifetime has passed. |
+| `404` | Any | The lease has ended. The client marks the job as `lease_lost`. |
+| `401`, `403` | Any | The token is not accepted any more. The job stops. |
+| Anything else | Any | Tried again, until the lifetime has passed. |
 
 A service without this call makes every job that lasts longer than a third of `ttl_s` say `lease_lost`.
 
 ### `DELETE {url}/offload/leases/{lease_id}`
 
-Release. Any `2xx` or `404` (already expired) is fine. A failure is only logged: the service frees the
+This releases the lease. Any `2xx` or `404` (already expired) is fine. A failure is only logged: the service frees the
 lease when `ttl_s` runs out.
 
-## What the service decides
+## What the Service Decides
 
-Not part of the contract, left to the service: the total, a per-group total, one active lease per
-session (fairness), and choosing `group`. Leases must expire after `ttl_s` so a crashed client cannot
+These are not part of the contract and are left to the service: the total, a per-group total, one active lease
+per session (fairness), and choosing `group`. Leases must expire after `ttl_s`, so that a crashed client cannot
 hold capacity forever.
 
-## Not in the contract
+## Not in the Contract
 
 There is no payload with prompts or file contents. The service only ever sees names and counts.

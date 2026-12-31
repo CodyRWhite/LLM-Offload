@@ -1,7 +1,7 @@
 # Contributing
 
-How to run the tests, which branches to use, and how a release is made. Bug reports are welcome in the
-[issues](https://github.com/CodyRWhite/llm-offload/issues).
+Want to change something? Here is how to run the tests, which branches to use, and how a release is made. Found a bug
+instead? Reports are welcome in the [issues](https://github.com/CodyRWhite/llm-offload/issues).
 
 ## Development
 
@@ -15,7 +15,7 @@ pytest
 
 The tests fake the LiteLLM gateway, so they need no network and no GPU.
 
-## Branches and pull requests
+## Branches and Pull Requests
 
 ```text
 feature/* | fix/* | docs/* | chore/* | ci/*  ->  integration  ->  main
@@ -32,12 +32,12 @@ Every pull request runs **CI**:
 
 It also runs the **PR checks**:
 
-- The branch flow above is enforced.
-- The title must follow [Conventional Commits](https://www.conventionalcommits.org/), for example `feat(router): ...`.
-- The dependency review fails on advisories of high severity.
-- Into `main`, a warning appears if the package changed without a new version.
+- **Branches:** the flow above is enforced.
+- **Title:** it must follow [Conventional Commits](https://www.conventionalcommits.org/), for example `feat(router): ...`.
+- **Dependencies:** the review fails on advisories of high severity.
+- **Version:** into `main`, a warning appears if the package changed without a new version.
 
-## Branch rules
+## Branch Rules
 
 The rules are kept as code in [`.github/rulesets/`](.github/rulesets):
 
@@ -57,11 +57,11 @@ done
 
 ## Releasing
 
-1. On a topic branch, raise the version in `pyproject.toml`, `server.json` (two places; CI fails if they disagree) and
-   `offload_mcp/__init__.py`, and in the install commands of [README.md](README.md#install) and
+1. **Raise the version.** On a topic branch, change it in `pyproject.toml`, `server.json` (two places; CI fails if they
+   disagree) and `offload_mcp/__init__.py`, and in the install commands of [README.md](README.md#install) and
    [docs/install.md](docs/install.md). Merge into `integration`.
-2. Tag that `integration` commit and push the tag: `git tag vX.Y.Z && git push origin vX.Y.Z`.
-3. Open a pull request from `integration` to `main`, and merge it when the checks are green.
+2. **Tag it.** Tag that `integration` commit and push the tag: `git tag vX.Y.Z && git push origin vX.Y.Z`.
+3. **Bring `main` up to date.** Open a pull request from `integration` to `main`, and merge it when the checks are green.
 
 The tag starts [`.github/workflows/release.yml`](.github/workflows/release.yml). It checks that the tag matches both version
 files and that the commit is on `integration`, and runs CI again. Then it
@@ -71,4 +71,4 @@ files and that the commit is on `integration`, and runs CI again. Then it
 - creates the GitHub release with both files, marked as a pre-release while the version is 0.x.
 
 **GitHub only.** The workflow also has steps for PyPI and the MCP Registry. They stay off as long as the repository variable
-`PYPI_ENABLED` is not set: this project is published on GitHub only.
+`PYPI_ENABLED` is not set: LLM-Offload is published on GitHub only.

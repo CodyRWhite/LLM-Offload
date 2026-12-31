@@ -1,83 +1,83 @@
 {
-  "name": "llm-offload",
+  "name": "LLM-Offload",
   "tagline": "Small edits on your own GPUs. The cloud model plans and reviews.",
-  "introduction": "{name} is an MCP server that hands small, bounded edits to models on your own servers. The cloud model passes file paths and a brief, and reads back only the parts that need a second look.",
-  "notice": "**Early software.** Version 0.x, so settings can still change. The package comes from the GitHub releases only. It is not on PyPI.",
+  "introduction": "{name} is an MCP server that hands small, bounded edits to models on your own servers. The cloud model passes file paths and a brief, then reads back only the parts that need a second look.",
+  "notice": "**Early software.** Version 0.x, so settings can still change. The package comes from the GitHub releases only. It is **not on PyPI**, so don't install it by its name alone.",
   "mark": "docs/images/logo/mark.svg",
   "banner": "docs/images/wiki/banner.svg",
   "start": [
     {
       "title": "Prepare",
-      "text": "Set up a LiteLLM gateway in front of your model servers with the [gateway checklist](../deploy/README.md)."
+      "text": "Put a LiteLLM gateway in front of your model servers. The [gateway checklist](../deploy/README.md) takes you through it."
     },
     {
       "title": "Install",
-      "text": "Install the release, write a config and register the server with Claude Code: [install guide](install.md)."
+      "text": "Install the release, write a config and register the server with Claude Code. [Install](install.md) has every step."
     },
     {
       "title": "Offload",
-      "text": "Hand over a first edit and review what comes back: [using it](usage.md)."
+      "text": "Hand over a first small edit and review what comes back. [Using It](usage.md) shows how."
     }
   ],
   "overview": {
     "file": "docs/images/overview-dark.svg",
-    "alt": "Overview: the orchestrator in the cloud calls offload-mcp on your machine over stdio. offload-mcp calls a LiteLLM gateway, which sends each job to one of several model servers of different sizes. Open WebUI uses the same gateway. A busy or failed job goes to a cloud subagent instead.",
+    "alt": "Overview: the Claude Orchestrator in the cloud calls LLM-Offload on your machine over stdio. LLM-Offload calls a LiteLLM gateway, which sends each job to one of several model servers of different sizes. Open WebUI uses the same gateway. A busy or failed job goes to a cloud subagent instead.",
     "caption": "The cloud model, the gateway and your model servers."
   },
   "guides": [
     {
       "title": "Install",
       "file": "docs/install.md",
-      "group": "Get started",
+      "group": "Get Started",
       "icon": "docs/images/wiki/install.svg",
       "summary": "From the GitHub release to a server that Claude Code can call."
     },
     {
-      "title": "Using it",
+      "title": "Using It",
       "file": "docs/usage.md",
-      "group": "Get started",
+      "group": "Get Started",
       "icon": "docs/images/wiki/usage.svg",
       "summary": "The three tools, what they answer, and what to do when a job is busy or fails."
     },
     {
-      "title": "Gateway setup",
+      "title": "Gateway Setup",
       "file": "deploy/README.md",
-      "group": "Your servers",
+      "group": "Your Servers",
       "icon": "docs/images/wiki/gateway.svg",
       "summary": "A checklist for LiteLLM, its keys, Open WebUI and the firewall."
     },
     {
-      "title": "Model servers",
+      "title": "Model Servers",
       "file": "docs/model-servers.md",
-      "group": "Your servers",
+      "group": "Your Servers",
       "icon": "docs/images/wiki/model-servers.svg",
       "summary": "Servers of different sizes, free memory, and one limit for all sessions."
     },
     {
       "title": "Settings",
       "file": "docs/configuration.md",
-      "group": "Your servers",
+      "group": "Your Servers",
       "icon": "docs/images/wiki/settings.svg",
       "summary": "Every setting of the config file, a full example, and effort routing."
     },
     {
-      "title": "How it works",
+      "title": "How It Works",
       "file": "docs/how-it-works.md",
-      "group": "Go further",
+      "group": "Go Further",
       "icon": "docs/images/wiki/how-it-works.svg",
       "summary": "What happens to a job, from the router to the result."
     },
     {
       "title": "Troubleshooting",
       "file": "docs/troubleshooting.md",
-      "group": "Go further",
+      "group": "Go Further",
       "icon": "docs/images/wiki/troubleshooting.svg",
       "summary": "Prompts that are too long, empty or cut-off answers, and models that think too long."
     },
     {
-      "title": "Telemetry and savings",
+      "title": "Telemetry and Savings",
       "file": "docs/telemetry.md",
-      "group": "Go further",
+      "group": "Go Further",
       "icon": "docs/images/wiki/telemetry.svg",
       "summary": "What is recorded for each job, and how the savings are estimated."
     }
