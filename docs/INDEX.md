@@ -6,7 +6,7 @@ The rest can wait until you need it.
 | Get Started | |
 |---|---|
 | [Install](install.md) | From the GitHub release to a server that Claude Code can call |
-| [Using It](usage.md) | The three tools, their answers, and the text for your `CLAUDE.md` |
+| [Using It](usage.md) | The three tools, their answers with a real call, and the text for your `CLAUDE.md` |
 
 | Your Servers | |
 |---|---|
