@@ -1,9 +1,10 @@
-# Telemetry and savings
+# Telemetry and Savings
 
-What is recorded about each job, where it goes, and how savings are estimated. Records hold names and counts, never briefs
-or file contents, and they go only to the places you set.
+Do the local models really save you something? The records help you find out. This page shows what is recorded about each job, where
+it goes and how savings are estimated. Records hold names and counts, **never** briefs or file contents, and they go only
+to the places you set.
 
-## Where records go
+## Where Records Go
 
 Every job writes one JSON record to each sink, also a `busy` or `failed` one, and one that was cancelled
 (`route: cancelled`). The orchestrator sees only the `job_id`.
@@ -13,7 +14,7 @@ Every job writes one JSON record to each sink, also a `busy` or `failed` one, an
 | `jsonl` | The default, `.offload/telemetry.jsonl` next to the config. Appends are locked, so several processes can share one file |
 | `http` | A `POST` per record. With `token_env` it sends `Authorization: Bearer <token>`, and is skipped with a warning if that variable is not set |
 
-## What a record holds
+## What a Record Holds
 
 | Fields | Meaning |
 |---|---|
@@ -28,9 +29,9 @@ Every job writes one JSON record to each sink, also a `busy` or `failed` one, an
 | `project`, `session` | Your optional labels |
 
 - Token counts come from the gateway's `usage` block, and are `null` if it is missing.
-- `node` comes from the `x-litellm-model-api-base` response header, and is `null` if the gateway does not send it.
-- `local_cache` is always `null`, because the gateway does not report hits of the KV cache. Local tokens cost nothing, so
-  this does not change the savings.
+- `node` comes from the `x-litellm-model-api-base` response header, and is `null` if the gateway doesn't send it.
+- `local_cache` is always `null`, because the gateway doesn't report hits of the KV cache. Local tokens cost nothing, so
+  this doesn't change the savings.
 
 One record in full:
 
@@ -55,10 +56,10 @@ One record in full:
 
 Optional keys can be added without a new `schema` number, so ignore keys that you don't know.
 
-## How savings are estimated
+## How Savings Are Estimated
 
 The *counterfactual* estimates what a cloud subagent on the job's `fallback_model` would have spent on the **first
-successful draft round**. The cloud would not repeat the mistakes of the local model.
+successful draft round**. The cloud wouldn't repeat the mistakes of the local model.
 
 ```text
 in          = draft_in  * tokenizer_factor * agent_turns
@@ -82,9 +83,9 @@ pricing page: US dollars per million tokens, per model and token type, keyed by 
 nightly job, from these records plus LiteLLM's spend logs, joined on `job_id`. Every gateway call carries `job_id`, `task`,
 `stage`, `round` and `fallback_model` in `x-litellm-spend-logs-metadata`.
 
-On a subscription plan the real currency is usage limits; dollars are only a proxy.
+On a subscription plan the real currency is usage limits. Dollars are only a proxy.
 
-## Work out the real savings
+## Work Out the Real Savings
 
 To calculate them yourself, note the outcome of each job on the side of the orchestrator, with its `job_id` and the cloud
 tokens spent on it. LiteLLM's spend logs are the source for local tokens, these records for rounds, flags and the
@@ -93,16 +94,17 @@ orchestrator's own model:
 
 | Outcome | Net saving |
 |---|---|
-| `done` | avoided cost - overhead |
+| `done` | Avoided cost - overhead |
 | `busy` or `failed`, done in the cloud | -overhead: you paid the cloud anyway, plus the attempt |
 | `done`, then redone in the cloud | -(overhead + the cost of doing it again) |
 
 Leave local models without a price in LiteLLM, so that the savings come from one place only. If a price or a token count is
 missing, report that job without dollars instead of guessing.
 
-## Is it worth it?
+## Is It Worth It?
 
-Track the redo rate: the jobs that were `done` locally and then had to be redone in the cloud. If it is high for a kind of
-task, that task saves nothing. Take it out of `models.draft`. As a rule of thumb, look closer when more than about 25 % of a
-kind of task is redone, or when it saves nothing over a week. If more than half of a day's jobs were `busy` or `failed`, the
-servers may be too small for the load.
+Track the redo rate: the jobs that were `done` locally and then had to be redone in the cloud. If it's high for a kind of
+task, that task saves nothing. Take it out of `models.draft`.
+
+As a rule of thumb, look closer when more than about 25 % of a kind of task is redone, or when it saves nothing over a
+week. If more than half of a day's jobs were `busy` or `failed`, the servers may be too small for the load.

@@ -7,39 +7,39 @@
 <path d="M384 132H414" fill="none" stroke="#4468BB" stroke-width="2" marker-end="url(#a)"/>
 <path d="M580 132H610" fill="none" stroke="#4468BB" stroke-width="2" marker-end="url(#a)"/>
 <path d="M694 174V236" fill="none" stroke="#4468BB" stroke-width="2" marker-end="url(#a)"/>
-<text x="706" y="211" font-size="13" fill="#444A52" font-weight="400" text-anchor="start">pass</text>
+<text x="706" y="211" font-size="13" fill="#444A52" font-weight="400" text-anchor="start">Pass</text>
 <path d="M612 278H582" fill="none" stroke="#4468BB" stroke-width="2" marker-end="url(#a)"/>
 <path d="M416 278H386" fill="none" stroke="#4468BB" stroke-width="2" marker-end="url(#a)"/>
 <path d="M220 278H190" fill="none" stroke="#4468BB" stroke-width="2" marker-end="url(#a)"/>
 <path d="M694 90V56H302V88" fill="none" stroke="#4468BB" stroke-width="2" stroke-dasharray="6 5" marker-end="url(#a)"/>
 <path d="M498 90V56" fill="none" stroke="#4468BB" stroke-width="2" stroke-dasharray="6 5"/>
 <text x="498" y="26" font-size="13" fill="#1B242F" font-weight="600" text-anchor="middle">Retry: hard error or high-severity issue</text>
-<text x="498" y="44" font-size="13" fill="#444A52" font-weight="400" text-anchor="middle">errors are fed back, up to max_rounds (default 3)</text>
+<text x="498" y="44" font-size="13" fill="#444A52" font-weight="400" text-anchor="middle">Errors are fed back, up to max_rounds (default 3)</text>
 <rect x="24" y="90" width="164" height="84" rx="10" fill="#FFFFFF" stroke="#B5B1B3" stroke-width="1.5"/>
 <text x="106.0" y="111.5" font-size="15" fill="#1B242F" font-weight="700" text-anchor="middle">Router</text>
-<text x="106.0" y="129.5" font-size="12.5" fill="#444A52" font-weight="400" text-anchor="middle">pick group + server</text>
-<text x="106.0" y="146.5" font-size="12.5" fill="#444A52" font-weight="400" text-anchor="middle">busy if wait &gt;</text>
+<text x="106.0" y="129.5" font-size="12.5" fill="#444A52" font-weight="400" text-anchor="middle">Pick group + server</text>
+<text x="106.0" y="146.5" font-size="12.5" fill="#444A52" font-weight="400" text-anchor="middle">Busy if wait &gt;</text>
 <text x="106.0" y="163.5" font-size="12.5" fill="#444A52" font-weight="400" text-anchor="middle">max_wait_s</text>
 <rect x="220" y="90" width="164" height="84" rx="10" fill="#FFFFFF" stroke="#2F519A" stroke-width="1.5"/>
-<text x="302.0" y="111.5" font-size="15" fill="#1B242F" font-weight="700" text-anchor="middle">Draft (local)</text>
-<text x="302.0" y="129.5" font-size="12.5" fill="#444A52" font-weight="400" text-anchor="middle">full files between</text>
+<text x="302.0" y="111.5" font-size="15" fill="#1B242F" font-weight="700" text-anchor="middle">Draft (Local)</text>
+<text x="302.0" y="129.5" font-size="12.5" fill="#444A52" font-weight="400" text-anchor="middle">Full files between</text>
 <text x="302.0" y="146.5" font-size="12.5" fill="#444A52" font-weight="400" text-anchor="middle">&lt;&lt;&lt;FILE path&gt;&gt;&gt;</text>
 <text x="302.0" y="163.5" font-size="12.5" fill="#444A52" font-weight="400" text-anchor="middle">markers</text>
 <rect x="416" y="90" width="164" height="84" rx="10" fill="#FFFFFF" stroke="#B5B1B3" stroke-width="1.5"/>
 <text x="498.0" y="120.0" font-size="15" fill="#1B242F" font-weight="700" text-anchor="middle">Validate</text>
-<text x="498.0" y="138.0" font-size="12.5" fill="#444A52" font-weight="400" text-anchor="middle">plain code, no LLM</text>
-<text x="498.0" y="155.0" font-size="12.5" fill="#444A52" font-weight="400" text-anchor="middle">paths, parse, py_compile</text>
+<text x="498.0" y="138.0" font-size="12.5" fill="#444A52" font-weight="400" text-anchor="middle">Plain code, no LLM</text>
+<text x="498.0" y="155.0" font-size="12.5" fill="#444A52" font-weight="400" text-anchor="middle">Paths, parse, py_compile</text>
 <rect x="612" y="90" width="164" height="84" rx="10" fill="#FFFFFF" stroke="#2F519A" stroke-width="1.5"/>
-<text x="694.0" y="120.0" font-size="15" fill="#1B242F" font-weight="700" text-anchor="middle">Critic (local)</text>
-<text x="694.0" y="138.0" font-size="12.5" fill="#444A52" font-weight="400" text-anchor="middle">second pass reviews the</text>
+<text x="694.0" y="120.0" font-size="15" fill="#1B242F" font-weight="700" text-anchor="middle">Critic (Local)</text>
+<text x="694.0" y="138.0" font-size="12.5" fill="#444A52" font-weight="400" text-anchor="middle">Second pass reviews the</text>
 <text x="694.0" y="155.0" font-size="12.5" fill="#444A52" font-weight="400" text-anchor="middle">diff, returns issues</text>
 <rect x="24" y="238" width="164" height="84" rx="10" fill="#FFFFFF" stroke="#B5B1B3" stroke-width="1.5"/>
 <text x="106.0" y="268.0" font-size="15" fill="#1B242F" font-weight="700" text-anchor="middle">Orchestrator</text>
-<text x="106.0" y="286.0" font-size="12.5" fill="#444A52" font-weight="400" text-anchor="middle">reads flagged hunks,</text>
+<text x="106.0" y="286.0" font-size="12.5" fill="#444A52" font-weight="400" text-anchor="middle">Reads flagged hunks,</text>
 <text x="106.0" y="303.0" font-size="12.5" fill="#444A52" font-weight="400" text-anchor="middle">commits if satisfied</text>
 <rect x="220" y="238" width="164" height="84" rx="10" fill="#FFFFFF" stroke="#B5B1B3" stroke-width="1.5"/>
 <text x="302.0" y="268.0" font-size="15" fill="#1B242F" font-weight="700" text-anchor="middle">Result</text>
-<text x="302.0" y="286.0" font-size="12.5" fill="#444A52" font-weight="400" text-anchor="middle">summary, diffstat,</text>
+<text x="302.0" y="286.0" font-size="12.5" fill="#444A52" font-weight="400" text-anchor="middle">Summary, diffstat,</text>
 <text x="302.0" y="303.0" font-size="12.5" fill="#444A52" font-weight="400" text-anchor="middle">flagged[]</text>
 <rect x="416" y="238" width="164" height="84" rx="10" fill="#FFFFFF" stroke="#B5B1B3" stroke-width="1.5"/>
 <text x="498.0" y="268.0" font-size="15" fill="#1B242F" font-weight="700" text-anchor="middle">Apply</text>
@@ -47,10 +47,10 @@
 <text x="498.0" y="303.0" font-size="12.5" fill="#444A52" font-weight="400" text-anchor="middle">patch: patch file only</text>
 <rect x="612" y="238" width="164" height="84" rx="10" fill="#FFFFFF" stroke="#B5B1B3" stroke-width="1.5"/>
 <text x="694.0" y="259.5" font-size="15" fill="#1B242F" font-weight="700" text-anchor="middle">Flag</text>
-<text x="694.0" y="277.5" font-size="12.5" fill="#444A52" font-weight="400" text-anchor="middle">code, shell, config,</text>
+<text x="694.0" y="277.5" font-size="12.5" fill="#444A52" font-weight="400" text-anchor="middle">Code, shell, config,</text>
 <text x="694.0" y="294.5" font-size="12.5" fill="#444A52" font-weight="400" text-anchor="middle">patterns, warnings,</text>
 <text x="694.0" y="311.5" font-size="12.5" fill="#444A52" font-weight="400" text-anchor="middle">issues</text>
 <text x="24" y="350" font-size="13" fill="#444A52" font-weight="400" text-anchor="start">Out of rounds: status failed, nothing is written.</text>
 <text x="24" y="371" font-size="13" fill="#444A52" font-weight="400" text-anchor="start">Router busy: returned before any drafting; use a cloud subagent.</text>
-<text x="24" y="392" font-size="13" fill="#444A52" font-weight="400" text-anchor="start">offload-mcp never commits or pushes.</text>
+<text x="24" y="392" font-size="13" fill="#444A52" font-weight="400" text-anchor="start">LLM-Offload never commits or pushes.</text>
 </svg>

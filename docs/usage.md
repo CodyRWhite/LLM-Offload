@@ -1,11 +1,11 @@
-# Using it
+# Using It
 
-How to hand over an edit, what comes back, and what to do with it. The one who calls these tools is the
-*orchestrator*: the cloud model in your Claude Code session.
+How to hand over an edit, what comes back, and what to do with it. Normally you don't call these tools yourself. The
+*orchestrator* does: that's the cloud model in your Claude Code session.
 
 ## offload_status
 
-No parameters. A cheap capacity check for when you are unsure.
+A cheap look at what is free, for when you're not sure. It takes no parameters.
 
 | Field | Meaning |
 |---|---|
@@ -46,26 +46,26 @@ decomposed accents, or an absolute path.
 ### Choosing fallback_model
 
 `fallback_model` is required. Name the cloud model that you would run this job on yourself, and will if the job comes
-back `busy` or `failed`: for example `haiku`, `sonnet` or `opus`. It is the baseline for the savings estimate. With
+back `busy` or `failed`: for example `haiku`, `sonnet` or `opus`. The savings estimate uses it as its baseline. With
 [effort routing](configuration.md#effort-routing) it also picks the local tier, so choose it by the effort the job needs.
 It must be 1 to 64 characters of `[A-Za-z0-9._:-]`.
 
-### What comes back
+### What Comes Back
 
 | Field | When | Meaning |
 |---|---|---|
-| `status` | always | `done`, `busy` or `failed` |
-| `job_id`, `route`, `fallback_model` | always | Which job it was. `route` is `local` for a job that is `done`, else the same as `status` |
-| `node`, `model` | always | The server and the model group that did the work, or `null` if none did |
+| `status` | Always | `done`, `busy` or `failed` |
+| `job_id`, `route`, `fallback_model` | Always | Which job it was. `route` is `local` for a job that is `done`, else the same as `status` |
+| `node`, `model` | Always | The server and the model group that did the work, or `null` if none did |
 | `summary`, `diffstat` | `done` | What changed, in a sentence and in numbers |
 | `flagged` | `done` | The hunks to review, each with `file`, `hunk` and `reason` |
 | `patch_path` | `done` | The patch file, in `patch` mode |
-| `rounds` | always | How many drafts it took |
+| `rounds` | Always | How many drafts it took |
 | `critic` | `done` | Whether the local critic ran |
-| `restored` | `done`, if any | How many places outside the change were put back, per file. See [Only the change is kept](how-it-works.md#only-the-change-is-kept) |
+| `restored` | `done`, if any | How many places outside the change were put back, per file. See [Only the Change Is Kept](how-it-works.md#only-the-change-is-kept) |
 | `critic_skipped`, `warning` | `done`, if so | The critic could not run: read the full diff |
-| `unbudgeted` | if so | The [lease service](model-servers.md#one-limit-for-all-sessions) could not be reached, so the job ran under the local limit |
-| `lease_lost` | if so | The shared slot was lost while the job ran. `unbudgeted` is set too |
+| `unbudgeted` | If so | The [lease service](model-servers.md#one-limit-for-all-sessions) could not be reached, so the job ran under the local limit |
+| `lease_lost` | If so | The shared slot was lost while the job ran. `unbudgeted` is set too |
 | `reason` | `busy`, `failed` | Why |
 | `best_est_wait_s` | `busy`, if known | The shortest estimated wait |
 | `retryable` | `failed` | Whether a second try makes sense |
@@ -94,9 +94,9 @@ A longer sample, with illustrative values:
 
 ## offload_report
 
-Takes a `job_id` and returns the full [telemetry record](telemetry.md) of that job. For debugging only.
+Takes a `job_id` and returns the full [telemetry record](telemetry.md) of that job. It's for debugging only.
 
-## What to do with the answer
+## What to Do with the Answer
 
 | Answer | Do this |
 |---|---|
@@ -106,12 +106,13 @@ Takes a `job_id` and returns the full [telemetry record](telemetry.md) of that j
 | `failed`, `retryable: true` | Try once more, then use the cloud subagent. Never loop |
 | `failed`, `retryable: false` | Read `reason` and fix what it names, or use the cloud subagent |
 
-Nothing is ever committed or pushed for you. For edits of running text, read the whole diff: a small model can drop a
+Nothing is ever committed or pushed for you. For edits of running text, read the whole diff. A small model can drop a
 sentence, and [a quiet critic is no evidence](troubleshooting.md#limiting-thinking-and-output).
 
-## Text for your CLAUDE.md
+## Text for Your CLAUDE.md
 
-Put this in the `CLAUDE.md` of the projects that should use it. Keep it stable, because each edit breaks prompt caching.
+Put this in the `CLAUDE.md` of the projects that should use LLM-Offload. Keep it stable, because each edit breaks
+prompt caching.
 
 ```markdown
 ## Offloading to local models
