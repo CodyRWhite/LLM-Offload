@@ -4,7 +4,7 @@
 #   docker run -i --rm -v /home/me/src:/home/me/src \
 #     -v $PWD/config:/config:ro -v offload-telemetry:/data \
 #     offload-mcp --config /config/offload.yaml
-FROM python:3.12-slim
+FROM python:3.15-slim
 
 LABEL org.opencontainers.image.source="https://github.com/CodyRWhite/llm-offload" \
       org.opencontainers.image.description="MCP server that offloads docs/code edits to Ollama nodes" \
