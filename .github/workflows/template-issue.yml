@@ -1,0 +1,15 @@
+# Checks that an issue has the details its form asks for. How it works: https://github.com/CodyRWhite/.github
+name: Issue template
+
+on:
+  issues:
+    types: [opened, edited, reopened]
+
+permissions: {}
+
+jobs:
+  template:
+    permissions:
+      contents: read
+      issues: write
+    uses: CodyRWhite/.github/.github/workflows/issue.yml@fa5654610f552a47715ff15f5c7cef29f0d0c05f

@@ -1,0 +1,49 @@
+name: Problem
+description: Something doesn't work, or works differently than the guides say.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Thanks for helping! Leave out gateway keys, tokens, names and addresses, also in pictures.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The version of LLM-Offload, how you installed it (pip, uvx or container), and the system it runs on.
+    validations:
+      required: true
+  - type: input
+    id: client
+    attributes:
+      label: MCP client
+      description: The program that calls LLM-Offload, with its version. For example Claude Code.
+    validations:
+      required: true
+  - type: input
+    id: gateway
+    attributes:
+      label: Gateway
+      description: The version of LiteLLM, and what serves the models behind it, such as Ollama.
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model
+      description: The model that got the job, and its context window. If no model was reached, write that.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: What did you do
+      description: The call or the command, so that someone else can try the same.
+    validations:
+      required: true
+  - type: textarea
+    id: message
+    attributes:
+      label: What happened
+      description: What did you see, and what did you expect? Copy the text of the message, or the reason in the answer.
+    validations:
+      required: true

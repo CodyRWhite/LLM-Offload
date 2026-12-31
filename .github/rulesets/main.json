@@ -28,6 +28,7 @@
           { "context": "release ready" },
           { "context": "dependency review" },
           { "context": "repository check" },
+          { "context": "template / pull request" },
           { "context": "stdio smoke test" },
           { "context": "build dist + image" },
           { "context": "test (py3.10, mcp <2)" },

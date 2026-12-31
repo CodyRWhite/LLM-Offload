@@ -1,0 +1,16 @@
+# Checks the forms and the template themselves, when a pull request changes them. How it works: https://github.com/CodyRWhite/.github
+name: Template files
+
+on:
+  pull_request:
+    paths:
+      - .github/ISSUE_TEMPLATE/**
+      - .github/pull_request_template.md
+
+permissions: {}
+
+jobs:
+  template:
+    permissions:
+      contents: read
+    uses: CodyRWhite/.github/.github/workflows/validate.yml@fa5654610f552a47715ff15f5c7cef29f0d0c05f
