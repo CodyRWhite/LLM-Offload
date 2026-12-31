@@ -6,7 +6,7 @@ The rest can wait until you need it.
 | Get Started | |
 |---|---|
 | [Install](install.md) | From the GitHub release to a server that Claude Code can call |
-| [Using It](usage.md) | The three tools, their answers, and the text for your `CLAUDE.md` |
+| [Using It](usage.md) | The three tools, their answers with a real call, and the text for your `CLAUDE.md` |
 
 | Your Servers | |
 |---|---|
@@ -25,4 +25,5 @@ The rest can wait until you need it.
 | For Developers | |
 |---|---|
 | [Contributing](../CONTRIBUTING.md) | Tests, branches, pull requests and releases |
+| [Reporting a Security Problem](../SECURITY.md) | How to report it in private |
 | [Lease Service Contract](LEASE-API.md) | The HTTP interface of an optional shared limit |

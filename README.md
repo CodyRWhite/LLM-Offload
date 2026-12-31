@@ -39,99 +39,14 @@ frontier model. It needs a decent local one, and someone who checks the risky pa
   </picture>
 </p>
 
-> **Status: early software (0.x).** The automated tests use a stand-in gateway. Parts were also tried by hand on a live
-> LiteLLM with Ollama, in two small tests. Not tried yet: load on a full pool, the shared limit against a real service,
-> and the HTTP transport. [What was tested and what was not](docs/limitations.md#what-was-tested)
-
-## What It Looks Like
-
-There are no screens to show. Claude Code calls a tool and gets a short answer. This is a real call to `offload_edit` and
-its real answer, with only the folder shortened. A small stand-in played the gateway and the model, so you see how the tool
-works here, not how good a model is.
-
-The call:
-
-```json
-{
-  "task": "docs",
-  "brief": "The new --port option (src/cli.py) sets the port. Correct docs/setup.md, which says the port cannot be changed. Change nothing else.",
-  "paths": ["docs/setup.md"],
-  "context_paths": ["src/cli.py"],
-  "repo": "/path/to/notes-app",
-  "fallback_model": "haiku"
-}
-```
-
-The answer:
-
-```json
-{
-  "status": "done",
-  "job_id": "docs-20261230T225219-cd86",
-  "route": "local",
-  "fallback_model": "haiku",
-  "node": "small-host",
-  "model": "small",
-  "summary": "Replaced the statement that the port is fixed with the --port option.",
-  "diffstat": " docs/setup.md | 6 +++++-\n 1 file changed, 5 insertions(+), 1 deletion(-)",
-  "flagged": [
-    {
-      "file": "docs/setup.md",
-      "hunk": "@@ -8,7 +8,11 @@",
-      "reason": "shell commands in code block"
-    },
-    {
-      "file": "docs/setup.md",
-      "hunk": "@@ -8,7 +8,11 @@",
-      "reason": "validator: command `notes-app` not found in repo or on PATH"
-    }
-  ],
-  "patch_path": null,
-  "rounds": 1,
-  "critic": "ran"
-}
-```
-
-The edit is now in the working tree, uncommitted. The cloud model looks at the flagged hunk and commits it:
-
-```diff
--The port cannot be changed.
-+To use another port, add `--port`:
-+
-+```bash
-+notes-app serve --port 9000
-+```
-```
-
-## What Is in It
-
-| Part | What it does |
-|---|---|
-| [`offload_edit`](docs/usage.md#offload_edit) | Tool. Runs one edit on a local model and returns a summary and the hunks to review |
-| [`offload_status`](docs/usage.md#offload_status) | Tool. A cheap look at what is free, and how long a job would wait |
-| [`offload_report`](docs/usage.md#offload_report) | Tool. The full record of one job, for debugging |
-| [Router](docs/how-it-works.md#1-router) | Picks a model group by size, speed and load, and optionally by the effort a job needs |
-| [Telemetry](docs/telemetry.md) | One record per job, with tokens and an estimate of what the cloud would have spent |
-| [Gateway files](deploy/README.md) | Example settings for LiteLLM, Ollama and Open WebUI, with a checklist |
-
-The package is called `llm-offload-mcp`, the import package is `offload_mcp`, and the command is `offload-mcp`.
-
-## How It Works
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/images/pipeline-dark.svg">
-    <img alt="Pipeline: the router picks a model group or answers busy. The local model drafts whole files, plain code validates them, and a local critic reviews the diff. Errors go back to the draft, up to three rounds. What passes is flagged, applied to the working tree or a patch file, and returned to the orchestrator, which reviews the flagged hunks and commits." src="docs/images/pipeline-light.svg" width="800">
-  </picture>
-</p>
-
-If no round gives a good draft, the job is `failed` and nothing is written. [How It Works](docs/how-it-works.md)
-goes through each step.
+> **Status: early software (0.x).** Parts were tried on a live LiteLLM with Ollama, in two small tests. Not tried yet: load
+> on a full pool, the shared limit against a real service, and the HTTP transport.
+> [What was tested and what was not](docs/limitations.md#what-was-tested)
 
 ## Install
 
 You need Python 3.10 or newer, and a LiteLLM gateway that serves your model groups. No gateway yet? Follow the
-[gateway checklist](deploy/README.md) first.
+[gateway checklist](https://github.com/CodyRWhite/LLM-Offload/wiki/Gateway-Setup) first.
 
 > [!WARNING]
 > LLM-Offload is **not on PyPI**. Install it from the
@@ -144,36 +59,37 @@ curl -o offload.yaml https://raw.githubusercontent.com/CodyRWhite/llm-offload/v0
 ```
 
 Set `gateway.url`, the model group names and the `context_tokens` of each group in `offload.yaml`, and export this
-machine's gateway key as `LITELLM_API_KEY`. Then register the server with Claude Code:
+machine's gateway key as `LITELLM_API_KEY`. The key does **not** go in the file. Then register the server with Claude Code:
 
 ```bash
 claude mcp add offload --scope user -- offload-mcp --config /path/to/offload.yaml
 claude mcp list
 ```
 
-[Install](docs/install.md) also covers `uvx`, Docker, other MCP clients and a first job.
+Curious what comes back? Here is [a real call and its answer](docs/usage.md#a-real-call).
 
 ## Guides
 
+The guides are in the [wiki](https://github.com/CodyRWhite/LLM-Offload/wiki).
+
 | Guide | What it is for |
 |---|---|
-| [Install](docs/install.md) | From the GitHub release to a server that Claude Code can call |
-| [Using It](docs/usage.md) | The tools, their answers, and the text for your `CLAUDE.md` |
-| [Gateway Setup](deploy/README.md) | LiteLLM, its keys, Open WebUI and the firewall |
-| [Model Servers](docs/model-servers.md) | Servers of different sizes, free memory, and one limit for all sessions |
-| [Settings](docs/configuration.md) | Every setting, a full example, and effort routing |
-| [How It Works](docs/how-it-works.md) | What happens to a job, step by step |
-| [Troubleshooting](docs/troubleshooting.md) | Busy jobs, prompts that are too long, and replies that end badly |
-| [Telemetry and Savings](docs/telemetry.md) | What is recorded, and how savings are estimated |
-| [Security](docs/security.md) | What it reads, writes and runs, and what risk is left |
-| [Limitations](docs/limitations.md) | What was tested, and what it cannot do |
+| [Install](https://github.com/CodyRWhite/LLM-Offload/wiki/Install) | The full way, also with `uvx`, Docker or another MCP client, and a first job |
+| [Using It](https://github.com/CodyRWhite/LLM-Offload/wiki/Using-It) | The three tools, their answers, and the text for your `CLAUDE.md` |
+| [Gateway Setup](https://github.com/CodyRWhite/LLM-Offload/wiki/Gateway-Setup) | LiteLLM, its keys, Open WebUI and the firewall |
+| [Model Servers](https://github.com/CodyRWhite/LLM-Offload/wiki/Model-Servers) | Servers of different sizes, free memory, and one limit for all sessions |
+| [Settings](https://github.com/CodyRWhite/LLM-Offload/wiki/Settings) | Every setting, a full example, and effort routing |
+| [How It Works](https://github.com/CodyRWhite/LLM-Offload/wiki/How-It-Works) | What happens to a job, step by step |
+| [Troubleshooting](https://github.com/CodyRWhite/LLM-Offload/wiki/Troubleshooting) | Busy jobs, prompts that are too long, and replies that end badly |
+| [Telemetry and Savings](https://github.com/CodyRWhite/LLM-Offload/wiki/Telemetry-and-Savings) | What is recorded, and how savings are estimated |
 
-Building a shared limit of your own? The [Lease Service Contract](docs/LEASE-API.md) describes the interface.
-[Documentation](docs/INDEX.md) lists all documents.
+Two more pages are in the repository: [Security](docs/security.md) says what it reads, writes and runs, and what risk is left.
+[Limitations](docs/limitations.md) says what it can't do. [Documentation](docs/INDEX.md) lists everything.
 
 ## Contributing
 
 The tests need no network and no GPU. [CONTRIBUTING.md](CONTRIBUTING.md) has the setup, the branch rules and the release steps.
+Found a security problem? Please [report it in private](SECURITY.md).
 
 ## Sponsor
 

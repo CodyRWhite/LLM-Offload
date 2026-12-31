@@ -1,7 +1,8 @@
 # Contributing
 
 Want to change something? Here is how to run the tests, which branches to use, and how a release is made. Found a bug
-instead? Reports are welcome in the [issues](https://github.com/CodyRWhite/llm-offload/issues).
+instead? Reports are welcome in the [issues](https://github.com/CodyRWhite/llm-offload/issues). Security problems go
+[in private](SECURITY.md) instead.
 
 ## Development
 
@@ -18,7 +19,7 @@ The tests fake the LiteLLM gateway, so they need no network and no GPU.
 ## Branches and Pull Requests
 
 ```text
-feature/* | fix/* | docs/* | chore/* | ci/*  ->  integration  ->  main
+feature/* | fix/* | docs/* | chore/* | ci/* | dependabot/*  ->  integration  ->  main
 ```
 
 Work on a topic branch, such as `feature/<topic>`, and open a pull request into `integration`. `main` accepts pull requests
@@ -35,7 +36,17 @@ It also runs the **PR checks**:
 - **Branches:** the flow above is enforced.
 - **Title:** it must follow [Conventional Commits](https://www.conventionalcommits.org/), for example `feat(router): ...`.
 - **Dependencies:** the review fails on advisories of high severity.
+- **Repository:** no secret or local files, valid JSON, and no broken links between files. Try it with
+  `python3 tools/check_repository.py`.
 - **Version:** into `main`, a warning appears if the package changed without a new version.
+
+### Updates by Dependabot
+
+Every Monday, [Dependabot](.github/dependabot.yml) looks for newer actions, Python packages and base images, and opens pull
+requests into `integration`.
+
+**Security updates are different.** GitHub always opens them against `main`, where the branch check refuses them. Make the
+same change on a `fix/<topic>` branch, take it through `integration`, and close the pull request of Dependabot.
 
 ## Branch Rules
 

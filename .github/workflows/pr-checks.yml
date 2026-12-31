@@ -24,8 +24,8 @@ jobs:
               [ "$HEAD" = "integration" ] && [ "$SAME_REPO" = "true" ] \
                 || { echo "::error::main only accepts PRs from integration"; exit 1; } ;;
             integration)
-              [[ "$HEAD" =~ ^(feature|fix|docs|chore|ci)/ ]] || [ "$SAME_REPO" != "true" ] \
-                || { echo "::error::integration accepts feature/*, fix/*, docs/*, chore/*, ci/* branches"; exit 1; } ;;
+              [[ "$HEAD" =~ ^(feature|fix|docs|chore|ci|dependabot)/ ]] || [ "$SAME_REPO" != "true" ] \
+                || { echo "::error::integration accepts feature/*, fix/*, docs/*, chore/*, ci/*, dependabot/* branches"; exit 1; } ;;
           esac
 
   pr-title:
@@ -62,6 +62,17 @@ jobs:
           if n <= o:
               print(f"::warning::package changed but version not bumped ({'.'.join(sys.argv[1:])})")
           EOF
+
+  repository-check:
+    name: repository check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s tools
+      - run: python3 tools/check_repository.py
 
   dependency-review:
     name: dependency review

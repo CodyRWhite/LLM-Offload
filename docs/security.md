@@ -4,6 +4,8 @@ A local model gets to edit your files, so it's fair to ask what stops it from do
 only the files you list, refuses sensitive ones, never runs what a model wrote, and never commits or pushes. This page
 has the details of what it reads, writes and runs, and what risk is left.
 
+Found a security problem? Please [report it in private](../SECURITY.md).
+
 ## Files It Never Reads
 
 The server reads files itself, so Claude's own read restrictions do **not** apply to it. It has its own deny-list for `paths`
