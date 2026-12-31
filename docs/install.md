@@ -16,6 +16,8 @@ From the GitHub release to a server that Claude Code can call. Most of it is cop
 
 There are 3 ways to do this. Pick the one that fits, you only need one.
 
+The package is called `llm-offload-mcp`, the import package is `offload_mcp`, and the command is `offload-mcp`.
+
 ### pip
 
 ```bash

@@ -92,6 +92,65 @@ A longer sample, with illustrative values:
 }
 ```
 
+### A Real Call
+
+This is a real call to `offload_edit` and its real answer, with only the folder shortened. A small stand-in played the
+gateway and the model, so you see how the tool works here, not how good a model is.
+
+The call:
+
+```json
+{
+  "task": "docs",
+  "brief": "The new --port option (src/cli.py) sets the port. Correct docs/setup.md, which says the port cannot be changed. Change nothing else.",
+  "paths": ["docs/setup.md"],
+  "context_paths": ["src/cli.py"],
+  "repo": "/path/to/notes-app",
+  "fallback_model": "haiku"
+}
+```
+
+The answer:
+
+```json
+{
+  "status": "done",
+  "job_id": "docs-20261230T225219-cd86",
+  "route": "local",
+  "fallback_model": "haiku",
+  "node": "small-host",
+  "model": "small",
+  "summary": "Replaced the statement that the port is fixed with the --port option.",
+  "diffstat": " docs/setup.md | 6 +++++-\n 1 file changed, 5 insertions(+), 1 deletion(-)",
+  "flagged": [
+    {
+      "file": "docs/setup.md",
+      "hunk": "@@ -8,7 +8,11 @@",
+      "reason": "shell commands in code block"
+    },
+    {
+      "file": "docs/setup.md",
+      "hunk": "@@ -8,7 +8,11 @@",
+      "reason": "validator: command `notes-app` not found in repo or on PATH"
+    }
+  ],
+  "patch_path": null,
+  "rounds": 1,
+  "critic": "ran"
+}
+```
+
+The edit is now in the working tree, uncommitted. The cloud model looks at the flagged hunk and commits it:
+
+```diff
+-The port cannot be changed.
++To use another port, add `--port`:
++
++```bash
++notes-app serve --port 9000
++```
+```
+
 ## offload_report
 
 Takes a `job_id` and returns the full [telemetry record](telemetry.md) of that job. It's for debugging only.
