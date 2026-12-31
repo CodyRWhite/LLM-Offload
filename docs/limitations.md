@@ -1,8 +1,9 @@
 # Limitations
 
-What was tested, what was not, and what llm-offload cannot do. It is early software (0.x), so settings can still change.
+What was tested, what wasn't, and what LLM-Offload can't do. Better to read it here than to find out halfway through a job.
+It's early software (0.x), so settings can still change.
 
-## What was tested
+## What Was Tested
 
 **Automated tests.** All of them use a fake gateway (`httpx.MockTransport`) and hand-written replies that follow the
 documented shapes of LiteLLM and Ollama (`tests/test_realistic.py`). None were recorded from a live system.
@@ -17,7 +18,7 @@ documented shapes of LiteLLM and Ollama (`tests/test_realistic.py`). None were r
 | 9 jobs with one 35B model in two groups, text only | `think: false` makes drafts 2 to 5 times faster, but the critic misses more |
 | The size estimate, in both tests with jobs | 1.15 to 1.4 times the real count for text and code, up to 4 % too low for numbers |
 
-## Not tried yet
+## Not Tried Yet
 
 - The gateway under load: 429, 503 and `Retry-After` when a pool is really full.
 - That the `x-litellm-*` response headers arrive as documented, and that `user_header_mappings` works.
@@ -32,7 +33,7 @@ documented shapes of LiteLLM and Ollama (`tests/test_realistic.py`). None were r
 
 The prompts have not been tuned on real Qwen output. Check the first drafts carefully.
 
-## Known limits
+## Known Limits
 
 - **Files that contain the answer format** cannot be edited: a line `<<<FILE ...`, or one that ends in `<<<END>>>`, as in the
   sources of this project. The job fails and says so.
@@ -41,11 +42,11 @@ The prompts have not been tuned on real Qwen output. Check the first drafts care
 - **A cancelled request** still leaves its edit in the working tree if it was cancelled in the instant the files were written.
 - **Sizes are estimated** from the number of characters, not with a tokenizer, and can come out slightly low for numeric data.
   The check for a cut prompt is only as good as the usage block of the server. See
-  [Prompts that are too long](troubleshooting.md#prompts-that-are-too-long).
+  [Prompts That Are Too Long](troubleshooting.md#prompts-that-are-too-long).
 - **Free memory** on a model server is checked only with
   [`groups.<name>.memory`](model-servers.md#free-memory-one-pc-per-group). Without it, keep other heavy work off a server
   while a model loads, or load models ahead of time.
 - **Options in the text** are checked against `--help` only for commands that you allow-list.
-- **Edits of white space alone** cannot be offloaded. See [Only the change is kept](how-it-works.md#only-the-change-is-kept).
+- **Edits of white space alone** cannot be offloaded. See [Only the Change Is Kept](how-it-works.md#only-the-change-is-kept).
 - **Code edits** (`task="code"`) come second after docs. Track the [redo rate](telemetry.md#is-it-worth-it) before you rely on
   them.
