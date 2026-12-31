@@ -40,6 +40,10 @@ It also runs the **PR checks**:
   `python3 tools/check_repository.py`.
 - **Version:** into `main`, a warning appears if the package changed without a new version.
 
+**The templates are checked.** Issues and pull requests need text under each heading. Tick each line of the checklist, or
+write `(n/a: reason)` after it. A comment says what is still missing, and an edit runs the check again. An incomplete issue
+closes after 14 days without an answer.
+
 ### Updates by Dependabot
 
 Every Monday, [Dependabot](.github/dependabot.yml) looks for newer actions, Python packages and base images, and opens pull

@@ -1,0 +1,15 @@
+# Checks that the description of a pull request is filled in. How it works: https://github.com/CodyRWhite/.github
+name: Template
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions: {}
+
+jobs:
+  template:
+    permissions:
+      contents: read
+      pull-requests: write
+    uses: CodyRWhite/.github/.github/workflows/pull-request.yml@fa5654610f552a47715ff15f5c7cef29f0d0c05f
