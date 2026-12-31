@@ -110,8 +110,8 @@ The edit is now in the working tree, uncommitted. The cloud model looks at the f
 | [`offload_edit`](docs/usage.md#offload_edit) | Tool. Runs one edit on a local model and returns a summary and the hunks to review |
 | [`offload_status`](docs/usage.md#offload_status) | Tool. A cheap look at what is free, and how long a job would wait |
 | [`offload_report`](docs/usage.md#offload_report) | Tool. The full record of one job, for debugging |
-| [router](docs/how-it-works.md#1-router) | Picks a model group by size, speed and load, and optionally by the effort a job needs |
-| [telemetry](docs/telemetry.md) | One record per job, with tokens and an estimate of what the cloud would have spent |
+| [Router](docs/how-it-works.md#1-router) | Picks a model group by size, speed and load, and optionally by the effort a job needs |
+| [Telemetry](docs/telemetry.md) | One record per job, with tokens and an estimate of what the cloud would have spent |
 | [Gateway files](deploy/README.md) | Example settings for LiteLLM, Ollama and Open WebUI, with a checklist |
 
 The package is called `llm-offload-mcp`, the import package is `offload_mcp`, and the command is `offload-mcp`.
