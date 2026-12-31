@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.10", "3.11", "3.12", "3.13"]
+        python: ["3.10", "3.11", "3.12", "3.13", "3.14", "3.15"]
         mcp: ["<2", ">=2"]
         exclude:
           # mcp 2.x needs a newer Python; let pip decide, but don't test the oldest combo twice
