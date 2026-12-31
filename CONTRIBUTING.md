@@ -27,7 +27,7 @@ Work on a topic branch, such as `feature/<topic>`, and open a pull request into 
 
 Every pull request runs **CI**:
 
-- the tests on Python 3.10 to 3.13, against `mcp` 1.x and 2.x,
+- the tests on Python 3.10 to 3.15, against `mcp` 1.x and 2.x,
 - a smoke test over stdio,
 - a build of the package and the image.
 
@@ -39,6 +39,10 @@ It also runs the **PR checks**:
 - **Repository:** no secret or local files, valid JSON, and no broken links between files. Try it with
   `python3 tools/check_repository.py`.
 - **Version:** into `main`, a warning appears if the package changed without a new version.
+
+**The templates are checked.** Issues and pull requests need text under each heading. Tick each line of the checklist, or
+write `(n/a: reason)` after it. A comment says what is still missing, and an edit runs the check again. An incomplete issue
+closes after 14 days without an answer.
 
 ### Updates by Dependabot
 

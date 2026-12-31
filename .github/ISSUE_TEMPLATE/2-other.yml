@@ -1,0 +1,16 @@
+name: Something else
+description: An idea, a question, or a problem with the guides.
+body:
+  - type: textarea
+    id: about
+    attributes:
+      label: What is it about
+      description: Name the tool, the setting or the page if there is one. Leave out keys, names and addresses.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What should be different
+    validations:
+      required: true
