@@ -25,4 +25,5 @@ The rest can wait until you need it.
 | For Developers | |
 |---|---|
 | [Contributing](../CONTRIBUTING.md) | Tests, branches, pull requests and releases |
+| [Reporting a Security Problem](../SECURITY.md) | How to report it in private |
 | [Lease Service Contract](LEASE-API.md) | The HTTP interface of an optional shared limit |

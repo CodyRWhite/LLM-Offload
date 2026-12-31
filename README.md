@@ -174,6 +174,7 @@ Building a shared limit of your own? The [Lease Service Contract](docs/LEASE-API
 ## Contributing
 
 The tests need no network and no GPU. [CONTRIBUTING.md](CONTRIBUTING.md) has the setup, the branch rules and the release steps.
+Found a security problem? Please [report it in private](SECURITY.md).
 
 ## Sponsor
 
