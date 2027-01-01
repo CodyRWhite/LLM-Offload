@@ -5,6 +5,7 @@
   "notice": "**Early software.** Version 0.x, so settings can still change. The package comes from the GitHub releases only. It is **not on PyPI**, so don't install it by its name alone.",
   "mark": "docs/images/logo/mark.svg",
   "banner": "docs/images/wiki/banner.svg",
+  "footer_note": "{name} is an independent project and is not affiliated with Anthropic.",
   "start": [
     {
       "title": "Prepare",
